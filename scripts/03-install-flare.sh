@@ -19,7 +19,7 @@ Usage: sudo $0 [--version v0.8.1|latest] [--image REF] [--mount /mnt/models] [--
 Installs:
   - /usr/local/bin/flare (default: official NVIDIA GitHub release ${FLARE_VERSION};
                           pass --version latest for newest GitHub release, or --image REF for OCI extraction)
-  - /usr/local/bin/{hyperflare-kit,hyperflare-run,hyperflare-update,hyperflare-switch,hyperflare-fetch-binary,nvidia-gpu-tune,gpu-oc,hyperflare-dma-check,hyperflare-bench}
+  - /usr/local/bin/{flarectl,hyperflare-kit,hyperflare-run,hyperflare-update,hyperflare-switch,hyperflare-fetch-binary,nvidia-gpu-tune,gpu-oc,hyperflare-dma-check,hyperflare-bench}
   - /etc/hyperflare/hyperflare.env, /etc/hyperflare/kit.conf, and /etc/hyperflare/models.d/*.env
   - /etc/default/nvidia-gpu-tune (if not already present)
 EOF
@@ -54,7 +54,8 @@ FLARE_DST="/usr/local/bin/flare"
 DOC_DST="/usr/local/share/doc/hyperflare"
 
 # Install helper scripts & tools first so hyperflare-fetch-binary is available
-install -m 0755 "${KIT_DIR}/bin/hyperflare-kit"          /usr/local/bin/hyperflare-kit
+install -m 0755 "${KIT_DIR}/bin/flarectl"                /usr/local/bin/flarectl
+ln -sfn /usr/local/bin/flarectl                          /usr/local/bin/hyperflare-kit
 install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          /usr/local/bin/hyperflare-run
 install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
 install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch

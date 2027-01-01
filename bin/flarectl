@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# Unified control CLI for hyperflare-kit (status, switch, update, revert, logs).
+# Installed to /usr/local/bin/flarectl (symlinked from /usr/local/bin/hyperflare-kit)
+#
+# Usage:
+#   flarectl status                    # check active profile, endpoints, GPUs, drive, & auto-show logs on error
+#   sudo flarectl switch [PROFILE]     # interactive fzf model switcher (or direct profile switch)
+#   sudo flarectl update [--all]       # git pull kit repo & sync profiles + /usr/local/bin tools
+#   sudo flarectl revert [previous]    # revert to a previous saved config snapshot
+#   flarectl logs [-f] [-n N]          # show hyperflare.service journald logs
+#   flarectl list                      # list saved model profiles
+#   flarectl history                   # list saved revert snapshots
+set -euo pipefail
+
+KIT_CONF="${HYPERFLARE_KIT_CONF:-/etc/hyperflare/kit.conf}"
+ENV_FILE="${HYPERFLARE_ENV_FILE:-/etc/hyperflare/hyperflare.env}"
+PROFILES_DIR="${HYPERFLARE_PROFILES_DIR:-/etc/hyperflare/models.d}"
+SERVICE="${HYPERFLARE_SERVICE:-hyperflare}"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# Load kit location from /etc/hyperflare/kit.conf if present
+KIT_DIR=""
+KIT_USER=""
+if [[ -r "${KIT_CONF}" ]]; then
+  # shellcheck disable=SC1090
+  source "${KIT_CONF}"
+fi
+if [[ -z "${KIT_DIR}" && -d "${SCRIPT_DIR}/../config/models.d" ]]; then
+  KIT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+
+usage() {
+  cat <<EOF
+Usage: flarectl <command> [options]
+
+Commands:
+  status [--logs N]           Check active profile health: service state, every model HTTP endpoint,
+                              VRAM/RAM/drive usage; automatically shows error logs if anything is unhealthy.
+  switch [PROFILE|options]    Launch interactive fzf profile switcher (or switch directly to PROFILE).
+  update [--all] [--no-pull]  Pull latest hyperflare-kit from git and sync all profiles & tools.
+                              Pass --all to also update the official flare binary + active core delta.
+  revert [TAG|previous]       Revert to a saved config snapshot (fzf picker if TAG omitted).
+  logs [-f] [-n N]            Show hyperflare.service logs from journald (default: last 50 lines).
+  list                        List all available model profiles.
+  history                     List saved config revert snapshots.
+  -h, --help                  Show this help
+EOF
+}
+
+resolve_switch_bin() {
+  if [[ -x "${SCRIPT_DIR}/hyperflare-switch" ]]; then
+    printf '%s' "${SCRIPT_DIR}/hyperflare-switch"
+  elif [[ -x /usr/local/bin/hyperflare-switch ]]; then
+    printf '%s' /usr/local/bin/hyperflare-switch
+  else
+    echo "ERROR: hyperflare-switch not found." >&2
+    exit 1
+  fi
+}
+
+get_kv() {
+  local file="$1" key="$2" default="${3:-}" val
+  val="$(grep -E "^[[:space:]]*${key}=" "${file}" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+  printf '%s' "${val:-$default}"
+}
+
+cmd_update() {
+  local do_pull=1 do_all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-pull) do_pull=0; shift ;;
+      --all) do_all=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option for update: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: run with sudo: sudo flarectl update" >&2
+    exit 1
+  fi
+
+  if [[ -z "${KIT_DIR}" || ! -d "${KIT_DIR}" ]]; then
+    echo "ERROR: KIT_DIR is not configured or missing (${KIT_DIR:-<unset>})." >&2
+    echo "       Set KIT_DIR=/path/to/hyperflare-kit in ${KIT_CONF} or re-run scripts/03-install-flare.sh." >&2
+    exit 1
+  fi
+
+  # 1. Pull latest hyperflare-kit from git as the repo owner
+  if [[ "${do_pull}" -eq 1 && -d "${KIT_DIR}/.git" ]]; then
+    local repo_owner="${KIT_USER:-$(stat -c '%U' "${KIT_DIR}")}"
+    echo "==> [flarectl] Pulling latest from git in ${KIT_DIR} (as ${repo_owner})..."
+    if [[ -n "${repo_owner}" && "${repo_owner}" != "root" ]]; then
+      sudo -u "${repo_owner}" -H git -C "${KIT_DIR}" pull --ff-only
+    else
+      git -C "${KIT_DIR}" pull --ff-only
+    fi
+  elif [[ "${do_pull}" -eq 1 ]]; then
+    echo "NOTE: ${KIT_DIR} is not a git repo; skipping git pull and syncing local files."
+  fi
+
+  # 2. Sync tools into /usr/local/bin/
+  echo "==> [flarectl] Syncing helper tools to /usr/local/bin/..."
+  install -m 0755 "${KIT_DIR}/bin/flarectl"                /usr/local/bin/flarectl
+  ln -sfn /usr/local/bin/flarectl                          /usr/local/bin/hyperflare-kit
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          /usr/local/bin/hyperflare-run
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-fetch-binary" /usr/local/bin/hyperflare-fetch-binary
+  install -m 0755 "${KIT_DIR}/bin/nvidia-gpu-tune"         /usr/local/bin/nvidia-gpu-tune
+  install -m 0755 "${KIT_DIR}/bin/gpu-oc.py"               /usr/local/bin/gpu-oc
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-dma-check.py" /usr/local/bin/hyperflare-dma-check
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-bench.py"     /usr/local/bin/hyperflare-bench
+
+  # 3. Sync built-in model profiles to /etc/hyperflare/models.d/
+  # Updates kit-shipped profiles and prunes retired kit profiles while leaving custom user profiles untouched.
+  if [[ -d "${KIT_DIR}/config/models.d" ]]; then
+    mkdir -p "${PROFILES_DIR}"
+    local manifest="/etc/hyperflare/.kit-profiles"
+    local new_manifest
+    new_manifest="$(mktemp)"
+    local count=0 prof base
+    for prof in "${KIT_DIR}/config/models.d"/*.env; do
+      [[ -f "${prof}" ]] || continue
+      base="$(basename "${prof}")"
+      install -m 0644 "${prof}" "${PROFILES_DIR}/${base}"
+      printf '%s\n' "${base}" >> "${new_manifest}"
+      count=$((count + 1))
+    done
+    if [[ -f "${manifest}" ]]; then
+      while IFS= read -r old_base; do
+        [[ -n "${old_base}" ]] || continue
+        if ! grep -qxF "${old_base}" "${new_manifest}"; then
+          rm -f "${PROFILES_DIR}/${old_base}"
+        fi
+      done < "${manifest}"
+    fi
+    install -m 0644 "${new_manifest}" "${manifest}"
+    rm -f "${new_manifest}"
+    echo "==> [flarectl] Synced ${count} model profile(s) into ${PROFILES_DIR}/"
+  fi
+
+  if [[ "${do_all}" -eq 1 && -x /usr/local/bin/hyperflare-update ]]; then
+    echo "==> [flarectl] Running hyperflare-update..."
+    /usr/local/bin/hyperflare-update
+  fi
+
+  echo
+  echo "Available profiles (run 'sudo flarectl switch' to pick with fzf):"
+  "$(resolve_switch_bin)" --list | sed 's/^/  /'
+}
+
+cmd_logs() {
+  local follow=0 lines=50
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--follow) follow=1; shift ;;
+      -n|--lines) lines="${2:?missing value for -n}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option for logs: $1" >&2; exit 1 ;;
+    esac
+  done
+  local args=(-u "${SERVICE}" -n "${lines}" --no-pager)
+  [[ "${follow}" -eq 1 ]] && args=(-u "${SERVICE}" -n "${lines}" -f)
+  exec journalctl "${args[@]}"
+}
+
+probe_endpoint() {
+  local label="$1" port="$2"
+  local resp model_id
+  if resp="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/v1/models" 2>/dev/null)"; then
+    model_id="$(python3 -c 'import sys,json; d=json.loads(sys.stdin.read()); print((d.get("data") or [{}])[0].get("id","ok"))' <<<"${resp}" 2>/dev/null || echo "ok")"
+    printf '  \033[32m[OK]\033[0m      %-12s :%-5s  model=%s\n' "${label}" "${port}" "${model_id}"
+    return 0
+  else
+    printf '  \033[31m[DOWN]\033[0m    %-12s :%-5s  not responding on http://127.0.0.1:%s/v1/models\n' "${label}" "${port}" "${port}"
+    return 1
+  fi
+}
+
+cmd_status() {
+  local log_lines=30
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --logs|-n) log_lines="${2:?missing value}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option for status: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  local B=$'\033[1m' D=$'\033[2m' G=$'\033[32m' Y=$'\033[33m' R_RED=$'\033[31m' C=$'\033[36m' Z=$'\033[0m'
+
+  local flare_bin="/usr/local/bin/flare"
+  local mount_dir="/mnt/models"
+  local cur_repo="<unset>" cur_dep="<unset>" cur_gpus="0,1" port="8000" extra_insts=""
+  if [[ -r "${ENV_FILE}" ]]; then
+    flare_bin="$(get_kv "${ENV_FILE}" FLARE_BIN /usr/local/bin/flare)"
+    mount_dir="$(get_kv "${ENV_FILE}" MOUNT_DIR /mnt/models)"
+    cur_repo="$(get_kv "${ENV_FILE}" MODEL_REPO '<unset>')"
+    cur_dep="$(get_kv "${ENV_FILE}" DEPLOYMENT '<unset>')"
+    cur_gpus="$(get_kv "${ENV_FILE}" GPUS '0,1')"
+    port="$(get_kv "${ENV_FILE}" PORT '8000')"
+    extra_insts="$(get_kv "${ENV_FILE}" EXTRA_INSTANCES '')"
+  fi
+
+  # Identify active profile name if matching a saved profile
+  local active_profile="(custom)"
+  local pdir="${PROFILES_DIR}"
+  [[ ! -d "${pdir}" && -d "${SCRIPT_DIR}/../config/models.d" ]] && pdir="${SCRIPT_DIR}/../config/models.d"
+  if [[ -d "${pdir}" ]]; then
+    local pf
+    for pf in "${pdir}"/*.env; do
+      [[ -f "${pf}" ]] || continue
+      if [[ "$(get_kv "${pf}" MODEL_REPO '')" == "${cur_repo}" && "$(get_kv "${pf}" DEPLOYMENT '')" == "${cur_dep}" ]]; then
+        active_profile="$(basename "${pf}" .env)"
+        break
+      fi
+    done
+  fi
+
+  local svc_state svc_sub svc_since svc_badge
+  svc_state="$(systemctl is-active "${SERVICE}" 2>/dev/null || true)"
+  svc_sub="$(systemctl show -p SubState --value "${SERVICE}" 2>/dev/null || true)"
+  svc_since="$(systemctl show -p ActiveEnterTimestamp --value "${SERVICE}" 2>/dev/null || true)"
+  svc_state="${svc_state:-not-installed}"
+
+  local healthy=1
+  case "${svc_state}" in
+    active)     svc_badge="${G}active (${svc_sub})${Z}" ;;
+    activating) svc_badge="${Y}starting (${svc_sub})${Z}"; healthy=0 ;;
+    failed)     svc_badge="${R_RED}failed (${svc_sub})${Z}"; healthy=0 ;;
+    *)          svc_badge="${Y}${svc_state}${Z}"; healthy=0 ;;
+  esac
+
+  printf '%s=== Hyperflare Status ===%s\n' "${B}" "${Z}"
+  printf '  %s%-12s%s %s\n' "${C}" "Profile" "${Z}" "${active_profile}"
+  printf '  %s%-12s%s %s (%s, GPUs=%s)\n' "${C}" "Model" "${Z}" "${cur_repo}" "${cur_dep}" "${cur_gpus}"
+  printf '  %s%-12s%s %s\n' "${C}" "Flare" "${Z}" "$("${flare_bin}" --version 2>/dev/null || echo "<missing>")"
+  printf '  %s%-12s%s %s%s\n' "${C}" "Service" "${Z}" "${svc_badge}" "$([[ -n "${svc_since}" && "${svc_state}" == "active" ]] && printf ' %s(since %s)%s' "${D}" "${svc_since}" "${Z}" || true)"
+
+  if mountpoint -q "${mount_dir}" 2>/dev/null; then
+    printf '  %s%-12s%s %s\n' "${C}" "Drive" "${Z}" "$(df -h "${mount_dir}" | awk 'NR==2{printf "%s used / %s free (%s of %s)", $3, $4, $5, $2}')"
+  else
+    printf '  %s%-12s%s %s%s (NOT MOUNTED)%s\n' "${C}" "Drive" "${Z}" "${R_RED}" "${mount_dir}" "${Z}"
+    healthy=0
+  fi
+
+  local ram_line
+  ram_line="$(free -h | awk '/^Mem:/{printf "%s used / %s avail (of %s)", $3, $7, $2}')"
+  printf '  %s%-12s%s %s\n' "${C}" "Host RAM" "${Z}" "${ram_line}"
+
+  printf '\n%sEndpoints%s\n' "${B}" "${Z}"
+  local ep_failed=0
+  probe_endpoint "primary" "${port}" || ep_failed=1
+  if [[ -n "${extra_insts}" ]]; then
+    local -a inst_arr=()
+    IFS=';' read -r -a inst_arr <<< "${extra_insts}"
+    local spec iname imodel igpu iport idep iserved iextra
+    for spec in "${inst_arr[@]}"; do
+      [[ -n "${spec}" ]] || continue
+      IFS='|' read -r iname imodel igpu iport idep iserved iextra <<< "${spec}"
+      probe_endpoint "${iname}" "${iport}" || ep_failed=1
+    done
+  fi
+  [[ "${ep_failed}" -eq 1 ]] && healthy=0
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    printf '\n%sGPUs%s\n' "${B}" "${Z}"
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total,power.draw,power.limit,temperature.gpu --format=csv,noheader 2>/dev/null \
+      | awk -F', ' '{printf "  GPU %s: %-36s  VRAM %9s / %9s  Pwr %7s / %7s  Temp %s°C\n", $1, $2, $3, $4, $5, $6, $7}' || true
+  fi
+
+  if [[ "${healthy}" -eq 1 ]]; then
+    printf '\n%s[HEALTHY]%s All configured endpoints are loaded and serving.\n' "${G}" "${Z}"
+    return 0
+  fi
+
+  printf '\n%s[UNHEALTHY]%s Service or endpoint not ready. Recent logs (journalctl -u %s -n %s):\n' "${R_RED}" "${Z}" "${SERVICE}" "${log_lines}"
+  printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${Z}"
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl -u "${SERVICE}" -n "${log_lines}" --no-pager 2>&1 || true
+  else
+    echo "  (journalctl not available)"
+  fi
+  printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${Z}"
+  return 1
+}
+
+SUBCMD="${1:-}"
+if [[ -z "${SUBCMD}" || "${SUBCMD}" == "-h" || "${SUBCMD}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift
+
+case "${SUBCMD}" in
+  status)  cmd_status "$@" ;;
+  switch)  exec "$(resolve_switch_bin)" "$@" ;;
+  update)  cmd_update "$@" ;;
+  revert)  exec "$(resolve_switch_bin)" --revert "$@" ;;
+  logs)    cmd_logs "$@" ;;
+  list)    exec "$(resolve_switch_bin)" --list ;;
+  history) exec "$(resolve_switch_bin)" --history ;;
+  *)
+    echo "Unknown command: ${SUBCMD}" >&2
+    usage
+    exit 1
+    ;;
+esac

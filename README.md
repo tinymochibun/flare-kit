@@ -33,7 +33,7 @@ Or run any step individually:
 
 ## Installed System Layout
 
-- **Commands:** `/usr/local/bin/flare`, `/usr/local/bin/hyperflare-run`, `/usr/local/bin/hyperflare-switch`, `/usr/local/bin/hyperflare-update`, `/usr/local/bin/hyperflare-fetch-binary`, `/usr/local/bin/nvidia-gpu-tune`, `/usr/local/bin/gpu-oc`, `/usr/local/bin/hyperflare-dma-check`, `/usr/local/bin/hyperflare-bench`
+- **Commands:** `/usr/local/bin/flare`, `/usr/local/bin/flarectl` *(symlinked as `hyperflare-kit`)*, `/usr/local/bin/hyperflare-run`, `/usr/local/bin/hyperflare-switch`, `/usr/local/bin/hyperflare-update`, `/usr/local/bin/hyperflare-fetch-binary`, `/usr/local/bin/nvidia-gpu-tune`, `/usr/local/bin/gpu-oc`, `/usr/local/bin/hyperflare-dma-check`, `/usr/local/bin/hyperflare-bench`
 - **Configs:**
   - `/etc/hyperflare/hyperflare.env` — active model, GPUs, VRAM/RAM pools, port, MTP settings
   - `/etc/hyperflare/models.d/*.env` — saved model profiles for `hyperflare-switch`
@@ -70,27 +70,30 @@ gpu-oc
 hyperflare-bench
 ```
 
-## Switching Models, Updating Profiles & Reverting (`hyperflare-kit`)
+## Day-to-Day Control (`flarectl`)
 
 Dedicated models drive sizing (format with `sudo mkfs.ext4 -m 1 -L models /dev/sdX1` to reclaim 4% reserved blocks):
-- **Minimum (`500 GiB`):** fits 1× DeepSeek-V4.1-Flash core (`~377 GiB`) + prefix cache + staging; `hyperflare-switch` automatically purges old cores *before* downloading when `< 210 GiB` is free.
+- **Minimum (`500 GiB`):** fits 1× DeepSeek-V4.1-Flash core (`~377 GiB`) + prefix cache + staging; `flarectl switch` automatically purges old cores *before* downloading when `< 210 GiB` is free.
 - **Recommended (`600 GiB – 1 TB`):** at `>= 600 GiB`, same-family switches reuse ~185–200 GiB of hardlinked Engram blobs before purging the old core (much faster downloads).
 
 ```bash
-# Pull latest curated profiles & helper tools from this repo
-sudo hyperflare-kit update          # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
-sudo hyperflare-kit update --all    # also update official flare binary + current core delta
+# Check active profile health, every model endpoint, VRAM/RAM/drive, & auto-show logs on error
+flarectl status
 
-# Open interactive fzf picker (curated profiles, custom HF repo, or revert)
-sudo hyperflare-kit switch
+# Pull latest curated profiles & tools from this repo
+sudo flarectl update                # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
+sudo flarectl update --all          # also update official flare binary + current core delta
+
+# Open interactive fzf picker (curated profiles + revert)
+sudo flarectl switch
 
 # Quick commands
-hyperflare-kit status               # flare version, active model, service, GPUs, drive free space
-hyperflare-kit list                 # list all curated + custom model profiles
-hyperflare-kit history              # list saved revert snapshots
-sudo hyperflare-kit switch deepseek-v4.1-flash
-sudo hyperflare-kit revert          # fzf picker over saved config snapshots
-sudo hyperflare-kit revert previous # one-shot revert to prior config & re-fetch core
+flarectl logs -f                    # stream hyperflare.service journald logs
+flarectl list                       # list all curated + custom model profiles
+flarectl history                    # list saved revert snapshots
+sudo flarectl switch deepseek-v4.1-flash
+sudo flarectl revert                # fzf picker over saved config snapshots
+sudo flarectl revert previous       # one-shot revert to prior config & re-fetch core
 ```
 
 Every switch automatically snapshots `/etc/hyperflare/hyperflare.env` to `/var/lib/hyperflare/history/` before modifying anything, deletes old cores + caches from `/mnt/models` to keep the dedicated drive clean, downloads the new core, and restarts `hyperflare.service`.
