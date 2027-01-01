@@ -316,7 +316,8 @@ if [[ "${INSTALL_LAUNCHER}" -eq 1 ]]; then
   install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          "${LAUNCHER}"
   install -m 0755 "${KIT_DIR}/bin/hyperflare-fetch-binary" /usr/local/bin/hyperflare-fetch-binary
   install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
-  echo "Installed ${LAUNCHER}, /usr/local/bin/hyperflare-fetch-binary, /usr/local/bin/hyperflare-update"
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch
+  echo "Installed ${LAUNCHER}, hyperflare-fetch-binary, hyperflare-update, hyperflare-switch"
 fi
 
 if [[ "${UPDATE_BINARY}" -eq 1 ]]; then

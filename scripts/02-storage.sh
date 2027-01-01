@@ -55,7 +55,7 @@ if [[ ! -b "${DISK_DEV}" ]]; then
   echo "ERROR: Block device ${DISK_DEV} not found." >&2
   echo "If /dev/${DISK_BASE} is brand new and unformatted, partition and format it first:" >&2
   echo "  sudo parted -s /dev/${DISK_BASE} mklabel gpt mkpart primary ext4 0% 100%" >&2
-  echo "  sudo mkfs.ext4 -L models ${DISK_DEV}" >&2
+  echo "  sudo mkfs.ext4 -m 1 -L models ${DISK_DEV}" >&2
   exit 1
 fi
 

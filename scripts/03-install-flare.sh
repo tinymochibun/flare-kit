@@ -19,8 +19,8 @@ Usage: sudo $0 [--version v0.8.1|latest] [--image REF] [--mount /mnt/models] [--
 Installs:
   - /usr/local/bin/flare (default: official NVIDIA GitHub release ${FLARE_VERSION};
                           pass --version latest for newest GitHub release, or --image REF for OCI extraction)
-  - /usr/local/bin/{hyperflare-run,hyperflare-update,hyperflare-fetch-binary,nvidia-gpu-tune,gpu-oc,hyperflare-dma-check,hyperflare-bench}
-  - /etc/hyperflare/hyperflare.env (if not already present)
+  - /usr/local/bin/{hyperflare-run,hyperflare-update,hyperflare-switch,hyperflare-fetch-binary,nvidia-gpu-tune,gpu-oc,hyperflare-dma-check,hyperflare-bench}
+  - /etc/hyperflare/hyperflare.env and /etc/hyperflare/models.d/*.env (if not already present)
   - /etc/default/nvidia-gpu-tune (if not already present)
 EOF
 }
@@ -56,12 +56,19 @@ DOC_DST="/usr/local/share/doc/hyperflare"
 # Install helper scripts & tools first so hyperflare-fetch-binary is available
 install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          /usr/local/bin/hyperflare-run
 install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
+install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch
 install -m 0755 "${KIT_DIR}/bin/hyperflare-fetch-binary" /usr/local/bin/hyperflare-fetch-binary
 install -m 0755 "${KIT_DIR}/bin/nvidia-gpu-tune"         /usr/local/bin/nvidia-gpu-tune
 install -m 0755 "${KIT_DIR}/bin/gpu-oc.py"               /usr/local/bin/gpu-oc
 install -m 0755 "${KIT_DIR}/bin/hyperflare-dma-check.py" /usr/local/bin/hyperflare-dma-check
 install -m 0755 "${KIT_DIR}/bin/hyperflare-bench.py"     /usr/local/bin/hyperflare-bench
 echo "Installed tools into /usr/local/bin/"
+
+# Install fzf for interactive hyperflare-switch menu if apt-get is available
+if ! command -v fzf >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  echo "Installing fzf for interactive hyperflare-switch menu..."
+  apt-get update -qq && apt-get install -y -qq fzf || echo "NOTE: could not install fzf; hyperflare-switch will use built-in select menu."
+fi
 
 if [[ "${USE_STOCK_RELEASE}" -eq 0 ]]; then
   echo "==> [03-install-flare] Image=${FLARE_IMAGE}"
@@ -119,3 +126,12 @@ else
   echo "Installed default config: /etc/hyperflare/hyperflare.env (MOUNT_DIR=${MOUNT_DIR})"
 fi
 install_config_if_missing "${KIT_DIR}/config/nvidia-gpu-tune.env.example" /etc/default/nvidia-gpu-tune
+
+# Install built-in model switcher profiles without overwriting user edits
+if [[ -d "${KIT_DIR}/config/models.d" ]]; then
+  mkdir -p /etc/hyperflare/models.d
+  for prof in "${KIT_DIR}/config/models.d"/*.env; do
+    [[ -f "${prof}" ]] || continue
+    install_config_if_missing "${prof}" "/etc/hyperflare/models.d/$(basename "${prof}")"
+  done
+fi
