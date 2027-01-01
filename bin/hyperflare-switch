@@ -797,9 +797,12 @@ case "${MODE}" in
         MENU_ENTRIES+=("PROFILE:${f}"$'\t'"$(printf '%-26s %s%s' "${name}" "${flags}" "${desc}")")
       done
     fi
-    MENU_ENTRIES+=("CUSTOM:"$'\t'"$(printf '%-26s %s' '+ custom-hf-repo' 'Ad-hoc HF FLARE repo')")
     if [[ -d "${HISTORY_DIR}" ]] && find "${HISTORY_DIR}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q .; then
       MENU_ENTRIES+=("REVERT:"$'\t'"$(printf '%-26s %s' '<< revert-config' 'Restore previous config')")
+    fi
+    if [[ "${#MENU_ENTRIES[@]}" -eq 0 ]]; then
+      echo "ERROR: No profiles found in ${PROFILES_DIR}. Run 'sudo hyperflare-kit update' first." >&2
+      exit 1
     fi
 
     SELF_BIN="${BASH_SOURCE[0]}"
