@@ -25,6 +25,7 @@ fi
 
 MODE="interactive"
 TARGET_PROFILE=""
+PREVIEW_ENTRY=""
 CUSTOM_REPO=""
 CUSTOM_REVISION="gb202"
 CUSTOM_FILENAME="model.safetensors"
@@ -72,6 +73,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --list) MODE="list"; shift ;;
     --history) MODE="history"; shift ;;
+    --preview-entry) MODE="preview"; PREVIEW_ENTRY="${2:?missing value for --preview-entry}"; shift 2 ;;
     --repo) MODE="custom"; CUSTOM_REPO="${2:?missing value for --repo}"; shift 2 ;;
     --revision) CUSTOM_REVISION="${2:?missing value for --revision}"; shift 2 ;;
     --filename) CUSTOM_FILENAME="${2:?missing value for --filename}"; shift 2 ;;
@@ -238,6 +240,116 @@ print(f"{pub_ns}\t{pub_key}\t{','.join(deps)}")
 PY
 }
 
+render_preview_card() {
+  local entry="$1"
+  local B=$'\033[1m' D=$'\033[2m' C=$'\033[36m' G=$'\033[32m' Y=$'\033[33m' R=$'\033[0m'
+
+  case "${entry}" in
+    PROFILE:*)
+      local f="${entry#PROFILE:}"
+      [[ -f "${f}" ]] || { echo "Profile not found: ${f}"; return 0; }
+      local name desc pdate fver qual vram ram disk kv pwr b_short b_code b_pf b_conc
+      local repo rev dep gpus pvram pram estor ecache pcache conc mtp mtpa
+      name="$(get_kv "${f}" PROFILE_NAME "$(basename "${f}" .env)")"
+      desc="$(get_kv "${f}" PROFILE_DESC "")"
+      pdate="$(get_kv "${f}" PROFILE_DATE "unknown")"
+      fver="$(get_kv "${f}" PROFILE_FLARE_VERSION "v0.8.1+")"
+      qual="$(get_kv "${f}" PROFILE_QUALITY "")"
+      vram="$(get_kv "${f}" PROFILE_GPU_VRAM "")"
+      ram="$(get_kv "${f}" PROFILE_EXPERTS_RAM "")"
+      disk="$(get_kv "${f}" PROFILE_DISK "")"
+      kv="$(get_kv "${f}" PROFILE_KV_CACHE "")"
+      pwr="$(get_kv "${f}" PROFILE_POWER "")"
+      b_short="$(get_kv "${f}" PROFILE_BENCH_SHORT "")"
+      b_code="$(get_kv "${f}" PROFILE_BENCH_CODE "")"
+      b_pf="$(get_kv "${f}" PROFILE_BENCH_PREFILL "")"
+      b_conc="$(get_kv "${f}" PROFILE_BENCH_CONC "")"
+
+      repo="$(get_kv "${f}" MODEL_REPO "")"
+      rev="$(get_kv "${f}" MODEL_REVISION "gb202")"
+      dep="$(get_kv "${f}" DEPLOYMENT "gb202-tp2")"
+      gpus="$(get_kv "${f}" GPUS "0,1")"
+      pvram="$(get_kv "${f}" POOL_VRAM "")"
+      pram="$(get_kv "${f}" POOL_RAM "")"
+      estor="$(get_kv "${f}" ENGRAM_STORAGE "disk")"
+      ecache="$(get_kv "${f}" ENGRAM_CACHE "32G")"
+      pcache="$(get_kv "${f}" PREFIX_CACHE_MEM "16G")"
+      conc="$(get_kv "${f}" MAX_CONCURRENCY "16")"
+      mtp="$(get_kv "${f}" MTP_DRAFT_TOKENS "7")"
+      mtpa="$(get_kv "${f}" MTP_ADAPTIVE "1")"
+
+      local status_str=""
+      [[ "${repo}" == "${CUR_REPO}" && "${dep}" == "${CUR_DEPLOYMENT}" ]] && status_str+="${G}[ACTIVE]${R} "
+      is_repo_cached "${repo}" && status_str+="${C}[CACHED ON DRIVE]${R}"
+
+      printf '%s%s%s  %s\n' "${B}" "${name}" "${R}" "${status_str}"
+      [[ -n "${desc}" ]] && printf '%s%s%s\n' "${D}" "${desc}" "${R}"
+      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+      printf '  %s%-15s%s %s  %s(Profile Date: %s)%s\n' "${C}" "Flare Version" "${R}" "${fver}" "${D}" "${pdate}" "${R}"
+      printf '  %s%-15s%s %s @ %s\n' "${C}" "Repository" "${R}" "${repo}" "${rev}"
+      printf '  %s%-15s%s %s  (GPUs: %s · Concurrency: %s · MTP: %s%s)\n' \
+        "${C}" "Deployment" "${R}" "${dep}" "${gpus}" "${conc}" "${mtp}" "$([[ "${mtpa}" == "1" ]] && echo " adaptive" || true)"
+      [[ -n "${qual}" ]] && printf '  %s%-15s%s %s\n' "${C}" "Quality" "${R}" "${qual}"
+
+      printf '\n%sMemory & Storage Placement%s\n' "${B}" "${R}"
+      if [[ -n "${vram}" ]]; then
+        printf '  %s%-15s%s %s\n' "${Y}" "Per GPU VRAM" "${R}" "${vram}"
+      fi
+      if [[ -n "${ram}" ]]; then
+        printf '  %s%-15s%s %s\n' "${Y}" "Experts in RAM" "${R}" "${ram}"
+      elif [[ -n "${pram}" ]]; then
+        printf '  %s%-15s%s pool_vram=%s / pool_ram=%s\n' "${Y}" "Experts in RAM" "${R}" "${pvram}" "${pram}"
+      else
+        printf '  %s%-15s%s 0 GiB (resident)\n' "${Y}" "Experts in RAM" "${R}"
+      fi
+      if [[ -n "${disk}" ]]; then
+        printf '  %s%-15s%s %s\n' "${Y}" "On Disk" "${R}" "${disk}"
+      else
+        printf '  %s%-15s%s Engram=%s (cache %s) · Prefix RAM=%s\n' "${Y}" "On Disk" "${R}" "${estor}" "${ecache}" "${pcache}"
+      fi
+      [[ -n "${kv}" ]]  && printf '  %s%-15s%s %s\n' "${Y}" "KV Cache" "${R}" "${kv}"
+      [[ -n "${pwr}" ]] && printf '  %s%-15s%s %s\n' "${Y}" "Power / Host" "${R}" "${pwr}"
+
+      if [[ -n "${b_short}${b_code}${b_pf}${b_conc}" ]]; then
+        printf '\n%sBenchmarks%s\n' "${B}" "${R}"
+        [[ -n "${b_short}" ]] && printf '  %s%-15s%s %s\n' "${G}" "Short Chat" "${R}" "${b_short}"
+        [[ -n "${b_code}" ]]  && printf '  %s%-15s%s %s\n' "${G}" "Decode (C=1)" "${R}" "${b_code}"
+        [[ -n "${b_pf}" ]]    && printf '  %s%-15s%s %s\n' "${G}" "Prefill" "${R}" "${b_pf}"
+        [[ -n "${b_conc}" ]]  && printf '  %s%-15s%s %s\n' "${G}" "Concurrent" "${R}" "${b_conc}"
+      fi
+      ;;
+    CUSTOM:*)
+      printf '%s+ Custom Hugging Face Repo%s\n' "${B}" "${R}"
+      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+      printf '  Prompts for any Hugging Face FLARE repo (e.g. owner/model-FLARE),\n'
+      printf '  auto-fetches gb202/publisher.json & deployments, saves a reusable\n'
+      printf '  profile into %s, purges old cores, and switches cleanly.\n' "${PROFILES_DIR}"
+      ;;
+    REVERT:*)
+      printf '%s<< Revert to Saved Config Snapshot%s\n' "${B}" "${R}"
+      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+      printf '  Opens an fzf picker over saved /etc/hyperflare/hyperflare.env snapshots.\n'
+      printf '  Restores config, cleans drive, re-fetches prior core, and restarts.\n\n'
+      list_history | sed 's/^/  /'
+      ;;
+    *)
+      if [[ -f "${entry}/hyperflare.env" ]]; then
+        local sf="${entry}/hyperflare.env"
+        printf '%sSaved Snapshot: %s%s\n' "${B}" "$(basename "${entry}")" "${R}"
+        printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+        printf '  %s%-15s%s %s\n' "${C}" "Saved At" "${R}" "$(cat "${entry}/timestamp" 2>/dev/null || echo unknown)"
+        printf '  %s%-15s%s %s @ %s\n' "${C}" "Repository" "${R}" "$(get_kv "${sf}" MODEL_REPO '<unset>')" "$(get_kv "${sf}" MODEL_REVISION 'gb202')"
+        printf '  %s%-15s%s %s (GPUs: %s)\n' "${C}" "Deployment" "${R}" "$(get_kv "${sf}" DEPLOYMENT '<unset>')" "$(get_kv "${sf}" GPUS '0,1')"
+        printf '  %s%-15s%s Engram=%s/%s · Prefix=%s · Pool=%s/%s\n' "${C}" "Memory" "${R}" \
+          "$(get_kv "${sf}" ENGRAM_STORAGE disk)" "$(get_kv "${sf}" ENGRAM_CACHE 32G)" \
+          "$(get_kv "${sf}" PREFIX_CACHE_MEM 16G)" "$(get_kv "${sf}" POOL_VRAM '-')" "$(get_kv "${sf}" POOL_RAM '-')"
+      else
+        echo "${entry}"
+      fi
+      ;;
+  esac
+}
+
 pick_with_fzf_or_select() {
   local header="$1" preview_cmd="$2"
   shift 2
@@ -245,11 +357,11 @@ pick_with_fzf_or_select() {
   if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
     if [[ -n "${preview_cmd}" ]]; then
       printf '%s\n' "${entries[@]}" | fzf \
-        --height=75% --border --reverse --ansi \
+        --height=85% --border --reverse --ansi \
         --delimiter=$'\t' --with-nth=2 \
         --header="${header}" \
         --preview="${preview_cmd}" \
-        --preview-window='down:45%:wrap' \
+        --preview-window='down:65%:wrap' \
         | cut -f1
     else
       printf '%s\n' "${entries[@]}" | fzf \
@@ -629,7 +741,8 @@ handle_revert() {
       echo "ERROR: No saved revert snapshots found in ${HISTORY_DIR}." >&2
       exit 1
     fi
-    snap_dir="$(pick_with_fzf_or_select "Revert Hyperflare config (Enter to select, Esc to cancel):" 'cat {1}/hyperflare.env' "${hist_entries[@]}")" || exit 0
+    local self_bin="${BASH_SOURCE[0]}"
+    snap_dir="$(pick_with_fzf_or_select "Revert Hyperflare config (Enter to select, Esc to cancel):" "HYPERFLARE_ENV_FILE='${ENV_FILE}' HYPERFLARE_HISTORY_DIR='${HISTORY_DIR}' '${self_bin}' --preview-entry {1}" "${hist_entries[@]}")" || exit 0
   fi
 
   [[ -n "${snap_dir}" && -f "${snap_dir}/hyperflare.env" ]] || {
@@ -649,6 +762,10 @@ case "${MODE}" in
     ;;
   history)
     list_history
+    exit 0
+    ;;
+  preview)
+    render_preview_card "${PREVIEW_ENTRY}"
     exit 0
     ;;
   revert)
@@ -692,9 +809,8 @@ case "${MODE}" in
       MENU_ENTRIES+=("REVERT:"$'\t'"$(printf '%-26s %s' '<< revert-config' 'Restore a previous saved /etc/hyperflare/hyperflare.env snapshot')")
     fi
 
-    PREVIEW_CMD='case {1} in PROFILE:*) f="${1#PROFILE:}"; cat "$f" ;; CUSTOM:*) echo "Prompts for OWNER/REPO (and revision/deployment) from Hugging Face." ;; REVERT:*) echo "Opens saved config snapshots in '"${HISTORY_DIR}"'." ;; esac'
-    # fzf expands {1} directly in sh -c; use clean preview command:
-    PREVIEW_CMD='sel={1}; case "$sel" in PROFILE:*) cat "${sel#PROFILE:}" ;; CUSTOM:*) echo "Enter any Hugging Face FLARE repo (e.g. local-inference-lab/...)." ;; REVERT:*) ls -1t "'"${HISTORY_DIR}"'" 2>/dev/null | head -n 15 ;; esac'
+    SELF_BIN="${BASH_SOURCE[0]}"
+    PREVIEW_CMD="HYPERFLARE_ENV_FILE='${ENV_FILE}' HYPERFLARE_PROFILES_DIR='${PROFILES_DIR}' HYPERFLARE_HISTORY_DIR='${HISTORY_DIR}' '${SELF_BIN}' --preview-entry {1}"
 
     CHOICE="$(pick_with_fzf_or_select "Hyperflare Model Switcher | Active: ${CUR_REPO:-<unset>} (${CUR_DEPLOYMENT:-<unset>})" "${PREVIEW_CMD}" "${MENU_ENTRIES[@]}")" || exit 0
     case "${CHOICE}" in
