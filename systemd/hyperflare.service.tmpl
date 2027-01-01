@@ -1,0 +1,24 @@
+[Unit]
+Description=Hyperflare Inference Server
+After=network-online.target local-fs.target __MOUNT_UNIT__ nvidia-gpu-tune.service
+Wants=network-online.target nvidia-gpu-tune.service
+
+[Service]
+Type=simple
+User=__HYPERFLARE_USER__
+Group=__HYPERFLARE_GROUP__
+WorkingDirectory=/
+Environment=HYPERFLARE_ENV_LOADED=1
+EnvironmentFile=/etc/hyperflare/hyperflare.env
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+ExecStart=/usr/local/bin/hyperflare-run
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=78
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hyperflare
+
+[Install]
+WantedBy=multi-user.target

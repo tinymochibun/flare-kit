@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# System launcher for Hyperflare.
+# Installed to /usr/local/bin/hyperflare-run
+# Exits with code 78 (EX_CONFIG) if required mount or GPUs are absent so systemd marks
+# the service failed cleanly without writing to / or entering a restart loop.
+set -euo pipefail
+
+EX_CONFIG=78
+
+ENV_FILE="${HYPERFLARE_ENV_FILE:-/etc/hyperflare/hyperflare.env}"
+if [[ -z "${HYPERFLARE_ENV_LOADED:-}" && -r "${ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
+fi
+
+MOUNT_DIR="${MOUNT_DIR:-/mnt/models}"
+MODEL_DIR="${MODEL_DIR:-${MOUNT_DIR}/hyperflare}"
+FLARE_BIN="${FLARE_BIN:-/usr/local/bin/flare}"
+
+MODEL_REPO="${MODEL_REPO:-local-inference-lab/DeepSeek-V4.1-Flash-1214-BVT4.1-HYB-E4M3-2.54bpw-QAD-FLARE}"
+MODEL_SPEC="${MODEL_SPEC:-}"
+MODEL_REVISION="${MODEL_REVISION:-gb202}"
+MODEL_FILENAME="${MODEL_FILENAME:-model.safetensors}"
+PUBLISHER_NS="${PUBLISHER_NS:-local-inference-lab}"
+PUBLISHER_KEY="${PUBLISHER_KEY:-ff28cd31163a25ae8f340b0730e3671c2542f9a30ec01bdbedea793a97f7c37d}"
+PUBLISHER_KEYS="${PUBLISHER_KEYS:-}"
+
+GPUS="${GPUS:-0,1}"
+DEPLOYMENT="${DEPLOYMENT:-gb202-tp2}"
+# Pooled offload is OPTIONAL: leave empty for the resident deployment (all MoE experts in VRAM).
+POOL_VRAM="${POOL_VRAM:-}"
+POOL_RAM="${POOL_RAM:-}"
+ENGRAM_CACHE="${ENGRAM_CACHE:-32G}"
+ENGRAM_WORKERS="${ENGRAM_WORKERS:-4}"
+ENGRAM_RESIDENT_SCALES="${ENGRAM_RESIDENT_SCALES:-1}"
+PREFIX_CACHE_MEM="${PREFIX_CACHE_MEM:-16G}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
+
+MTP_DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-7}"
+MTP_ADAPTIVE="${MTP_ADAPTIVE:-1}"
+SCHEDULER_POLICY="${SCHEDULER_POLICY:-balanced}"
+BYPASS_PERFORMANCE_CHECK="${BYPASS_PERFORMANCE_CHECK:-1}"
+
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8000}"
+
+export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
+export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
+
+# --- Preflight checks (never touch filesystem if storage/GPUs are missing) ---
+if [[ ! -x "${FLARE_BIN}" ]]; then
+  echo "ERROR: flare executable not found: ${FLARE_BIN}" >&2
+  exit "${EX_CONFIG}"
+fi
+
+if ! mountpoint -q "${MOUNT_DIR}"; then
+  echo "ERROR: ${MOUNT_DIR} is not mounted (models disk detached?). Refusing to start or write to root filesystem." >&2
+  exit "${EX_CONFIG}"
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  echo "ERROR: nvidia-smi not found." >&2
+  exit "${EX_CONFIG}"
+fi
+
+AVAILABLE_GPUS="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr -d ' ' || true)"
+if [[ -z "${AVAILABLE_GPUS}" ]]; then
+  echo "ERROR: No NVIDIA GPUs detected (VFIO devices detached?)." >&2
+  exit "${EX_CONFIG}"
+fi
+
+IFS=',' read -r -a REQ_GPUS <<< "${GPUS}"
+for g in "${REQ_GPUS[@]}"; do
+  if ! grep -qx "${g}" <<< "${AVAILABLE_GPUS}"; then
+    echo "ERROR: Configured GPU ${g} (from GPUS=${GPUS}) is not present. Detected: ${AVAILABLE_GPUS//$'\n'/,}" >&2
+    exit "${EX_CONFIG}"
+  fi
+done
+
+if ! mkdir -p \
+  "${MODEL_DIR}/cores" \
+  "${MODEL_DIR}/cache" \
+  "${MODEL_DIR}/prefix-cache" \
+  "${MODEL_DIR}/.config/flare"; then
+  echo "ERROR: Cannot create directories under ${MODEL_DIR} as $(id -un). Re-run 02-storage.sh or check ownership." >&2
+  exit "${EX_CONFIG}"
+fi
+
+if [[ ! -w "${MODEL_DIR}/cores" || ! -w "${MODEL_DIR}/cache" ]]; then
+  echo "ERROR: ${MODEL_DIR} is not writable by $(id -un) (uid=$(id -u)). Check ownership after moving disk between VMs." >&2
+  exit "${EX_CONFIG}"
+fi
+
+TRUST_STORE="${MODEL_DIR}/.config/flare/trust.toml"
+
+echo "Checking GPUs..."
+nvidia-smi --query-gpu=index,name,memory.total,power.limit --format=csv
+if [[ -x /usr/local/bin/gpu-oc ]]; then
+  /usr/local/bin/gpu-oc || true
+fi
+echo "ulimit -l: $(ulimit -l)"
+TARGET_MODEL="${MODEL_SPEC:-${MODEL_REPO}}"
+echo "Starting Hyperflare (${TARGET_MODEL}) on ${HOST}:${PORT}..."
+
+ARGS=(
+  run "${TARGET_MODEL}"
+  --trust-store "${TRUST_STORE}"
+  --revision "${MODEL_REVISION}"
+  --filename "${MODEL_FILENAME}"
+  --core-cache "${MODEL_DIR}/cores"
+  --cache-dir "${MODEL_DIR}/cache"
+  --prefix-cache-disk "${MODEL_DIR}/prefix-cache"
+  --gpus "${GPUS}"
+  --deployment "${DEPLOYMENT}"
+  --embedding-table-storage disk
+  --embedding-table-cache-size "${ENGRAM_CACHE}"
+  --embedding-table-workers "${ENGRAM_WORKERS}"
+  --prefix-cache-memory "${PREFIX_CACHE_MEM}"
+  --kv-cache-limit memory
+  --max-concurrency "${MAX_CONCURRENCY}"
+  --mtp-draft-tokens "${MTP_DRAFT_TOKENS}"
+  --scheduler-policy "${SCHEDULER_POLICY}"
+  --host "${HOST}"
+  --port "${PORT}"
+)
+
+if [[ -n "${PUBLISHER_KEYS}" && -r "${PUBLISHER_KEYS}" ]]; then
+  ARGS+=(--publisher-keys "${PUBLISHER_KEYS}")
+fi
+
+if [[ "${ENGRAM_RESIDENT_SCALES}" == "0" ]]; then
+  ARGS+=(--no-embedding-table-resident-scales)
+fi
+
+if [[ "${MTP_ADAPTIVE}" == "1" ]]; then
+  ARGS+=(--mtp-adaptive-verification)
+else
+  ARGS+=(--no-mtp-adaptive-verification)
+fi
+
+# Pooled offload is opt-in: pass pool flags only when both capacities are set.
+if [[ -n "${POOL_VRAM}" && -n "${POOL_RAM}" ]]; then
+  ARGS+=(--pool-vram "${POOL_VRAM}" --pool-ram "${POOL_RAM}")
+elif [[ -n "${POOL_VRAM}" || -n "${POOL_RAM}" ]]; then
+  echo "ERROR: POOL_VRAM and POOL_RAM must both be set (or both empty) for pooled offload." >&2
+  exit "${EX_CONFIG}"
+fi
+
+if [[ "${BYPASS_PERFORMANCE_CHECK}" == "1" ]]; then
+  ARGS+=(--bypass-performance-check)
+fi
+
+# Use offline mode if target model is already cached; otherwise download & trust publisher unattended.
+# OFFLINE=auto (default) | 1 (force cached core) | 0 (force online fetch/refresh)
+WANT_OFFLINE="${OFFLINE:-auto}"
+case "${WANT_OFFLINE}" in
+  1) ARGS+=(--offline) ;;
+  0) ARGS+=(--dangerously-accept-publisher "${PUBLISHER_NS}" --dangerously-approve-key "${PUBLISHER_KEY}") ;;
+  *)
+    IS_CACHED=0
+    if [[ -n "${MODEL_SPEC}" ]]; then
+      IS_CACHED=1
+    elif [[ -d "${MODEL_DIR}/cores/origins" ]] && grep -qF "${MODEL_REPO}" "${MODEL_DIR}/cores/origins"/* 2>/dev/null; then
+      IS_CACHED=1
+    fi
+    if [[ "${IS_CACHED}" -eq 1 ]]; then
+      ARGS+=(--offline)
+    else
+      ARGS+=(
+        --dangerously-accept-publisher "${PUBLISHER_NS}"
+        --dangerously-approve-key "${PUBLISHER_KEY}"
+      )
+    fi
+    ;;
+esac
+
+if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA_SPLIT=(${EXTRA_FLARE_ARGS})
+  ARGS+=("${EXTRA_SPLIT[@]}")
+fi
+
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  printf 'DRY_RUN:'
+  printf ' %q' "${FLARE_BIN}" "${ARGS[@]}"
+  printf '\n'
+  exit 0
+fi
+
+exec "${FLARE_BIN}" "${ARGS[@]}"

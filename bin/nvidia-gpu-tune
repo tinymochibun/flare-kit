@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Apply (or reset) NVIDIA persistence mode, power limits, and clock offsets across all detected GPUs.
+# Installed to /usr/local/bin/nvidia-gpu-tune
+set -euo pipefail
+
+ENV_FILE="${NVIDIA_GPU_TUNE_ENV:-/etc/default/nvidia-gpu-tune}"
+if [[ -z "${NVIDIA_GPU_TUNE_ENV_LOADED:-}" && -r "${ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
+fi
+
+PERSISTENCE_MODE="${PERSISTENCE_MODE:-1}"
+POWER_LIMIT_W="${POWER_LIMIT_W:-}"
+MEM_OC_MHZ="${MEM_OC_MHZ:-}"
+CORE_OC_MHZ="${CORE_OC_MHZ:-}"
+GPU_OC_BIN="${GPU_OC_BIN:-/usr/local/bin/gpu-oc}"
+
+RESET=0
+if [[ "${1:-}" == "--reset" ]]; then
+  RESET=1
+elif [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  echo "Usage: nvidia-gpu-tune [--reset]"
+  echo "Reads defaults from ${ENV_FILE}."
+  exit 0
+fi
+
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  echo "ERROR: nvidia-smi not found." >&2
+  exit 1
+fi
+
+mapfile -t GPU_INDICES < <(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' || true)
+if [[ "${#GPU_INDICES[@]}" -eq 0 ]]; then
+  echo "No NVIDIA GPUs detected; nothing to tune."
+  exit 0
+fi
+
+echo "Detected ${#GPU_INDICES[@]} GPU(s): ${GPU_INDICES[*]}"
+
+if [[ "${RESET}" -eq 1 ]]; then
+  if [[ -x "${GPU_OC_BIN}" ]]; then
+    "${GPU_OC_BIN}" --reset
+  fi
+  for idx in "${GPU_INDICES[@]}"; do
+    def_pl="$(nvidia-smi -i "${idx}" --query-gpu=power.default_limit --format=csv,noheader,nounits | tr -d ' ' | cut -d. -f1)"
+    if [[ -n "${def_pl}" && "${def_pl}" =~ ^[0-9]+$ ]]; then
+      nvidia-smi -i "${idx}" -pl "${def_pl}"
+    fi
+  done
+  nvidia-smi --query-gpu=index,name,persistence_mode,power.limit --format=csv
+  exit 0
+fi
+
+for idx in "${GPU_INDICES[@]}"; do
+  if [[ "${PERSISTENCE_MODE}" == "1" ]]; then
+    nvidia-smi -i "${idx}" -pm 1
+  fi
+  if [[ -n "${POWER_LIMIT_W}" ]]; then
+    nvidia-smi -i "${idx}" -pl "${POWER_LIMIT_W}"
+  fi
+done
+
+if [[ -n "${MEM_OC_MHZ}" || -n "${CORE_OC_MHZ}" ]]; then
+  if [[ ! -x "${GPU_OC_BIN}" ]]; then
+    echo "ERROR: ${GPU_OC_BIN} not found; cannot apply clock offsets." >&2
+    exit 1
+  fi
+  OC_ARGS=()
+  [[ -n "${MEM_OC_MHZ}" ]] && OC_ARGS+=(--mem "${MEM_OC_MHZ}")
+  [[ -n "${CORE_OC_MHZ}" ]] && OC_ARGS+=(--core "${CORE_OC_MHZ}")
+  "${GPU_OC_BIN}" "${OC_ARGS[@]}"
+fi
+
+nvidia-smi --query-gpu=index,name,persistence_mode,power.limit --format=csv

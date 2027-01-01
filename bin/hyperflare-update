@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# One-command delta updater for Hyperflare binary + model core.
+# Installed to /usr/local/bin/hyperflare-update
+#
+# Updates:
+#   1. /usr/local/bin/flare from official NVIDIA GitHub releases (default, when FLARE_IMAGE is
+#      empty) or from FLARE_IMAGE (GHCR, no Docker) — only if remote version/digest changed.
+#   2. The configured MODEL_REPO @ MODEL_REVISION via `flare download` — only downloads changed
+#      blobs while the service stays up.
+#   3. Restarts hyperflare.service ONLY if the binary or core version actually changed (or
+#      --force-restart is passed), then health-checks /v1/models.
+#   4. With --prune-old, removes superseded older versions of the updated model via
+#      `flare models remove` + `flare models gc`.
+#
+# Usage:
+#   sudo hyperflare-update                # delta-update binary + core, restart if changed
+#   sudo hyperflare-update --prune-old    # also reclaim superseded versions of the same model
+#   sudo hyperflare-update --check        # check for binary/core updates without modifying anything
+#   sudo hyperflare-update --skip-binary  # only refresh the model core
+#   sudo hyperflare-update --skip-core    # only refresh the flare binary
+set -euo pipefail
+
+ENV_FILE="${HYPERFLARE_ENV_FILE:-/etc/hyperflare/hyperflare.env}"
+SERVICE="${HYPERFLARE_SERVICE:-hyperflare}"
+FETCH_BIN="${HYPERFLARE_FETCH_BIN:-/usr/local/bin/hyperflare-fetch-binary}"
+BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/hyperflare}"
+
+CHECK_ONLY=0
+SKIP_BINARY=0
+SKIP_CORE=0
+PRUNE_OLD=0
+FORCE_RESTART=0
+NO_RESTART=0
+WAIT_SECS=300
+IMAGE_OVERRIDE=""
+VERSION_OVERRIDE=""
+
+usage() {
+  cat <<EOF
+Usage: sudo $0 [options]
+
+One-command delta updater for Hyperflare (binary + model core).
+
+Options:
+  --check             Check if a newer binary or core is available; change nothing
+  --version VER       Official NVIDIA GitHub release tag or 'latest' (default: latest when FLARE_IMAGE is empty)
+  --image REF         Override FLARE_IMAGE to pull from an OCI image instead of official release
+  --skip-binary       Do not check/update /usr/local/bin/flare
+  --skip-core         Do not delta-fetch the configured model core
+  --prune-old         Remove superseded older versions of the updated model via flare models remove + gc
+  --wait SECS         Seconds to poll /v1/models after restart (default: 300; 0 = don't wait)
+  --force-restart     Restart ${SERVICE} even if nothing changed
+  --no-restart        Stage updates without restarting ${SERVICE}
+  -h, --help          Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) CHECK_ONLY=1; shift ;;
+    --version) VERSION_OVERRIDE="${2:?missing value for --version}"; IMAGE_OVERRIDE=""; shift 2 ;;
+    --image) IMAGE_OVERRIDE="${2:?missing value for --image}"; VERSION_OVERRIDE=""; shift 2 ;;
+    --skip-binary) SKIP_BINARY=1; shift ;;
+    --skip-core) SKIP_CORE=1; shift ;;
+    --prune-old) PRUNE_OLD=1; shift ;;
+    --wait) WAIT_SECS="${2:?missing value for --wait}"; shift 2 ;;
+    --force-restart) FORCE_RESTART=1; shift ;;
+    --no-restart) NO_RESTART=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ "${CHECK_ONLY}" -eq 0 && "${EUID}" -ne 0 ]]; then
+  echo "ERROR: run with sudo (or pass --check for read-only check)." >&2
+  exit 1
+fi
+
+[[ -r "${ENV_FILE}" ]] || { echo "ERROR: ${ENV_FILE} not readable." >&2; exit 1; }
+
+set -a
+# shellcheck disable=SC1090
+source "${ENV_FILE}"
+set +a
+
+MOUNT_DIR="${MOUNT_DIR:-/mnt/models}"
+MODEL_DIR="${MODEL_DIR:-${MOUNT_DIR}/hyperflare}"
+FLARE_BIN="${FLARE_BIN:-/usr/local/bin/flare}"
+FLARE_IMAGE="${IMAGE_OVERRIDE:-${FLARE_IMAGE:-}}"
+FLARE_VERSION="${VERSION_OVERRIDE:-${FLARE_VERSION:-latest}}"
+if [[ -n "${VERSION_OVERRIDE}" ]]; then
+  FLARE_IMAGE=""
+fi
+MODEL_REPO="${MODEL_REPO:?MODEL_REPO is unset in ${ENV_FILE}}"
+MODEL_REVISION="${MODEL_REVISION:-gb202}"
+MODEL_FILENAME="${MODEL_FILENAME:-model.safetensors}"
+PUBLISHER_KEYS="${PUBLISHER_KEYS:-}"
+GPUS="${GPUS:-0,1}"
+PORT="${PORT:-8000}"
+TRUST_STORE="${MODEL_DIR}/.config/flare/trust.toml"
+
+# Count GPUs for --tensor-parallel (e.g. "0,1" -> 2)
+IFS=',' read -r -a GPU_ARR <<< "${GPUS}"
+TP_SIZE="${#GPU_ARR[@]}"
+
+# Determine service user so downloaded files stay owned by the service user
+SVC_USER="$(systemctl show -p User --value "${SERVICE}" 2>/dev/null || true)"
+SVC_USER="${SVC_USER:-${SUDO_USER:-$(id -un)}}"
+
+run_as_svc_user() {
+  if [[ "${EUID}" -eq 0 && -n "${SVC_USER}" && "${SVC_USER}" != "root" ]]; then
+    sudo -u "${SVC_USER}" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+if ! mountpoint -q "${MOUNT_DIR}"; then
+  echo "ERROR: ${MOUNT_DIR} is not mounted." >&2
+  exit 1
+fi
+
+# Fallback to kit's fetcher if not yet installed to /usr/local/bin
+if [[ ! -x "${FETCH_BIN}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -x "${SCRIPT_DIR}/hyperflare-fetch-binary" ]]; then
+    FETCH_BIN="${SCRIPT_DIR}/hyperflare-fetch-binary"
+  fi
+fi
+
+# Snapshot installed models before update: "model<TAB>version"
+list_versions() {
+  local d m v
+  if [[ ! -d "${MODEL_DIR}/cores/models" ]]; then
+    return 0
+  fi
+  for d in "${MODEL_DIR}/cores/models"/*/*; do
+    [[ -d "${d}" ]] || continue
+    v="$(basename "${d}")"
+    m="$(basename "$(dirname "${d}")")"
+    printf '%s\t%s\n' "${m}" "${v}"
+  done | sort
+}
+
+BINARY_CHANGED=0
+CORE_CHANGED=0
+
+echo "==> [hyperflare-update] Repo=${MODEL_REPO} @ ${MODEL_REVISION} (TP=${TP_SIZE}) | Flare=${FLARE_IMAGE:-$FLARE_VERSION}"
+
+# ---------- 1. Binary check / update ----------
+if [[ "${SKIP_BINARY}" -eq 0 ]]; then
+  if [[ -n "${FLARE_IMAGE}" ]]; then
+    if [[ ! -x "${FETCH_BIN}" ]]; then
+      echo "WARN: ${FETCH_BIN} not found; skipping binary update." >&2
+    elif [[ "${CHECK_ONLY}" -eq 1 ]]; then
+      set +e
+      "${FETCH_BIN}" --image "${FLARE_IMAGE}" --dst "${FLARE_BIN}" --check
+      rc=$?
+      set -e
+      if [[ "${rc}" -eq 10 ]]; then
+        BINARY_CHANGED=1
+      elif [[ "${rc}" -ne 0 ]]; then
+        exit "${rc}"
+      fi
+    else
+      BEFORE_VER="$("${FLARE_BIN}" --version 2>/dev/null || echo missing)"
+      OUT="$("${FETCH_BIN}" --image "${FLARE_IMAGE}" --dst "${FLARE_BIN}")"
+      echo "  ${OUT}"
+      if [[ "${OUT}" == UPDATED:* ]]; then
+        BINARY_CHANGED=1
+        mkdir -p "${BACKUP_ROOT}"
+        echo "  Binary updated: ${BEFORE_VER} -> $("${FLARE_BIN}" --version 2>/dev/null || true)"
+      fi
+    fi
+  else
+    WANT_TAG="${FLARE_VERSION}"
+    if [[ "${WANT_TAG}" == "latest" ]]; then
+      WANT_TAG="$(curl -fsSL https://api.github.com/repos/NVIDIA/hyperflare-inference/releases/latest \
+        | python3 -c 'import sys,json; print(json.load(sys.stdin)["tag_name"])')"
+    fi
+    BEFORE_VER="$("${FLARE_BIN}" --version 2>/dev/null || echo missing)"
+    if [[ "${BEFORE_VER}" == "flare ${WANT_TAG#v}" ]]; then
+      echo "  UNCHANGED: ${FLARE_BIN} (${BEFORE_VER}) matches official ${WANT_TAG}"
+    elif [[ "${CHECK_ONLY}" -eq 1 ]]; then
+      echo "  UPDATE_AVAILABLE: official ${WANT_TAG} (installed: ${BEFORE_VER})"
+      BINARY_CHANGED=1
+    else
+      ARCH="$(uname -m)"
+      case "${ARCH}" in
+        x86_64)  FLARE_ARCH="amd64" ;;
+        aarch64) FLARE_ARCH="arm64" ;;
+        *) echo "ERROR: Unsupported architecture: ${ARCH}" >&2; exit 1 ;;
+      esac
+      TMP_DIR="$(mktemp -d)"
+      URL="https://github.com/NVIDIA/hyperflare-inference/releases/download/${WANT_TAG}/flare-linux-${FLARE_ARCH}.tgz"
+      echo "  Downloading ${URL}..."
+      curl -fsSL -o "${TMP_DIR}/flare.tgz" "${URL}"
+      tar -xzf "${TMP_DIR}/flare.tgz" -C "${TMP_DIR}"
+      install -m 0755 "${TMP_DIR}/flare/flare" "${FLARE_BIN}"
+      rm -rf "${TMP_DIR}"
+      BINARY_CHANGED=1
+      echo "  Binary updated: ${BEFORE_VER} -> $("${FLARE_BIN}" --version 2>/dev/null || true)"
+    fi
+  fi
+fi
+
+# ---------- 2. Core delta check / download ----------
+if [[ "${SKIP_CORE}" -eq 0 ]]; then
+  if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+    echo "  Installed local models:"
+    run_as_svc_user "${FLARE_BIN}" models --core-cache "${MODEL_DIR}/cores" --plain list 2>&1 \
+      | grep -E "^[^[:space:]]|Version|Update available|Update date" | sed 's/^/    /' || true
+  else
+    BEFORE_VERS="$(list_versions)"
+    DL_ARGS=(
+      download "${MODEL_REPO}"
+      --revision "${MODEL_REVISION}"
+      --filename "${MODEL_FILENAME}"
+      --tensor-parallel "${TP_SIZE}"
+      --core-cache "${MODEL_DIR}/cores"
+      --cache-dir "${MODEL_DIR}/cache"
+      --trust-store "${TRUST_STORE}"
+    )
+    if [[ -n "${PUBLISHER_KEYS}" && -r "${PUBLISHER_KEYS}" ]]; then
+      DL_ARGS+=(--publisher-keys "${PUBLISHER_KEYS}")
+    fi
+
+    echo "==> [hyperflare-update] Delta-fetching ${MODEL_REPO} (${MODEL_REVISION}, TP=${TP_SIZE})..."
+    DL_OUT="$(run_as_svc_user "${FLARE_BIN}" "${DL_ARGS[@]}" 2>&1 | tee /dev/stderr)"
+    NEW_PATH="$(printf '%s\n' "${DL_OUT}" | tail -n1 | tr -d '\r')"
+
+    AFTER_VERS="$(list_versions)"
+    if [[ "${BEFORE_VERS}" != "${AFTER_VERS}" ]]; then
+      CORE_CHANGED=1
+      echo "  New core version installed: ${NEW_PATH}"
+    else
+      echo "  Core is already at the latest version (${NEW_PATH})."
+    fi
+  fi
+fi
+
+if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+  echo "==> [hyperflare-update] --check complete."
+  exit 0
+fi
+
+# ---------- 3. Restart service if anything changed ----------
+if [[ "${BINARY_CHANGED}" -eq 0 && "${CORE_CHANGED}" -eq 0 && "${FORCE_RESTART}" -eq 0 ]]; then
+  echo "==> [hyperflare-update] Already up to date; ${SERVICE} left untouched."
+  exit 0
+fi
+
+if [[ "${NO_RESTART}" -eq 1 ]]; then
+  echo "==> [hyperflare-update] --no-restart: updates staged (binary_changed=${BINARY_CHANGED}, core_changed=${CORE_CHANGED})."
+  exit 0
+fi
+
+echo "==> [hyperflare-update] Restarting ${SERVICE} (binary_changed=${BINARY_CHANGED}, core_changed=${CORE_CHANGED})..."
+systemctl restart "${SERVICE}"
+
+HEALTHY=0
+if [[ "${WAIT_SECS}" -gt 0 ]]; then
+  echo "==> [hyperflare-update] Waiting up to ${WAIT_SECS}s for http://127.0.0.1:${PORT}/v1/models"
+  deadline=$((SECONDS + WAIT_SECS))
+  while (( SECONDS < deadline )); do
+    if ! systemctl is-active --quiet "${SERVICE}"; then
+      echo "ERROR: ${SERVICE} is not active." >&2
+      journalctl -u "${SERVICE}" -n 40 --no-pager >&2 || true
+      exit 1
+    fi
+    if curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
+      HEALTHY=1
+      break
+    fi
+    sleep 3
+  done
+  if [[ "${HEALTHY}" -eq 1 ]]; then
+    echo "==> [hyperflare-update] Healthy: $(curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/v1/models" | tr -d '\n' | cut -c1-180)"
+  else
+    echo "ERROR: ${SERVICE} did not become healthy within ${WAIT_SECS}s." >&2
+    journalctl -u "${SERVICE}" -n 40 --no-pager >&2 || true
+    exit 1
+  fi
+fi
+
+# ---------- 4. Optional prune of superseded versions of the SAME model ----------
+if [[ "${PRUNE_OLD}" -eq 1 && "${CORE_CHANGED}" -eq 1 && -n "${NEW_PATH:-}" && -d "${NEW_PATH}" ]]; then
+  NEW_VER="$(basename "${NEW_PATH}")"
+  RAW_MODEL_DIR="$(basename "$(dirname "${NEW_PATH}")")"
+  # Decode Flare's _5F escaping for CLI model name (e.g. carrier_5F1214_5Fpre_5Fqad -> carrier_1214_pre_qad)
+  MODEL_NAME="${RAW_MODEL_DIR//_5F/_}"
+  REMOVED=0
+  for old_dir in "${MODEL_DIR}/cores/models/${RAW_MODEL_DIR}"/*; do
+    [[ -d "${old_dir}" ]] || continue
+    old_ver="$(basename "${old_dir}")"
+    [[ "${old_ver}" == "${NEW_VER}" ]] && continue
+    echo "==> [hyperflare-update] Pruning superseded version ${MODEL_NAME}@${old_ver}"
+    if run_as_svc_user "${FLARE_BIN}" models --core-cache "${MODEL_DIR}/cores" remove "${MODEL_NAME}@${old_ver}"; then
+      REMOVED=1
+    fi
+  done
+  if [[ "${REMOVED}" -eq 1 ]]; then
+    run_as_svc_user "${FLARE_BIN}" models --core-cache "${MODEL_DIR}/cores" gc
+  fi
+fi
+
+echo "==> [hyperflare-update] Done."

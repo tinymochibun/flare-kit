@@ -1,0 +1,18 @@
+[Unit]
+Description=NVIDIA GPU Persistence, Power Limit, and Clock Tuning
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+ConditionPathExists=/dev/nvidia0
+
+[Service]
+Type=oneshot
+Environment=NVIDIA_GPU_TUNE_ENV_LOADED=1
+EnvironmentFile=-/etc/default/nvidia-gpu-tune
+ExecStart=/usr/local/bin/nvidia-gpu-tune
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nvidia-gpu-tune
+
+[Install]
+WantedBy=multi-user.target
