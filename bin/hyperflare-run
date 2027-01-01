@@ -24,7 +24,7 @@ MODEL_SPEC="${MODEL_SPEC:-}"
 MODEL_REVISION="${MODEL_REVISION:-gb202}"
 MODEL_FILENAME="${MODEL_FILENAME:-model.safetensors}"
 PUBLISHER_NS="${PUBLISHER_NS-local-inference-lab}"
-PUBLISHER_KEY="${PUBLISHER_KEY-ff28cd31163a25ae8f340b0730e3671c2542f9a30ec01bdbedea793a97f7c37d}"
+PUBLISHER_KEY="${PUBLISHER_KEY-937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1}"
 PUBLISHER_KEYS="${PUBLISHER_KEYS:-}"
 
 GPUS="${GPUS:-0,1}"
@@ -190,7 +190,13 @@ case "${WANT_OFFLINE}" in
     elif [[ -d "${MODEL_DIR}/cores/origins" ]] && grep -qF "${MODEL_REPO}" "${MODEL_DIR}/cores/origins"/* 2>/dev/null; then
       IS_CACHED=1
     fi
-    if [[ "${IS_CACHED}" -eq 1 ]]; then
+    IS_TRUSTED=1
+    if [[ -n "${PUBLISHER_NS}" && -n "${PUBLISHER_KEY}" ]]; then
+      if [[ ! -r "${TRUST_STORE}" ]] || ! grep -qF "${PUBLISHER_KEY}" "${TRUST_STORE}" 2>/dev/null; then
+        IS_TRUSTED=0
+      fi
+    fi
+    if [[ "${IS_CACHED}" -eq 1 && "${IS_TRUSTED}" -eq 1 ]]; then
       ARGS+=(--offline)
     elif [[ -n "${PUBLISHER_NS}" && -n "${PUBLISHER_KEY}" ]]; then
       ARGS+=(

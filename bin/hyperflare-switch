@@ -189,7 +189,7 @@ resolve_hf_metadata() {
   # Prints "PUBLISHER_NS<TAB>PUBLISHER_KEY<TAB>DEPLOYMENTS_CSV" for a HF repo@rev
   local repo="$1" rev="$2"
   python3 - "${repo}" "${rev}" <<'PY'
-import json, sys, urllib.request
+import hashlib, json, sys, urllib.request
 
 repo, rev = sys.argv[1], sys.argv[2]
 def fetch(url):
@@ -205,9 +205,9 @@ try:
     pub_ns = pub.get("namespace") or pub_ns
     pk = pub.get("public_key")
     if isinstance(pk, list):
-        pub_key = bytes(pk).hex()
+        pub_key = hashlib.sha256(bytes(pk)).hexdigest()
     elif isinstance(pk, str):
-        pub_key = pk
+        pub_key = hashlib.sha256(bytes.fromhex(pk)).hexdigest() if len(pk) == 64 else pk
 except Exception:
     pass
 
@@ -411,12 +411,13 @@ apply_profile_to_env() {
 perform_switch() {
   local source_env="$1" source_label="$2"
 
-  local new_repo new_rev new_file new_pub_ns new_pub_key new_dep new_gpus new_pool_vram new_pool_ram
+  local new_repo new_rev new_file new_pub_ns new_pub_key new_pub_keys new_dep new_gpus new_pool_vram new_pool_ram
   new_repo="$(get_kv "${source_env}" MODEL_REPO '')"
   new_rev="$(get_kv "${source_env}" MODEL_REVISION 'gb202')"
   new_file="$(get_kv "${source_env}" MODEL_FILENAME 'model.safetensors')"
   new_pub_ns="$(get_kv "${source_env}" PUBLISHER_NS 'local-inference-lab')"
   new_pub_key="$(get_kv "${source_env}" PUBLISHER_KEY '')"
+  new_pub_keys="$(get_kv "${source_env}" PUBLISHER_KEYS '')"
   new_dep="$(get_kv "${source_env}" DEPLOYMENT 'gb202-tp2')"
   new_gpus="$(get_kv "${source_env}" GPUS "${GPUS}")"
   new_pool_vram="$(get_kv "${source_env}" POOL_VRAM '')"
@@ -518,8 +519,8 @@ EOF
     --cache-dir "${MODEL_DIR}/cache"
     --trust-store "${TRUST_STORE}"
   )
-  if [[ -n "${new_pub_ns}" && -n "${new_pub_key}" ]]; then
-    dl_args+=(--dangerously-accept-publisher "${new_pub_ns}" --dangerously-approve-key "${new_pub_key}")
+  if [[ -n "${new_pub_keys}" && -r "${new_pub_keys}" ]]; then
+    dl_args+=(--publisher-keys "${new_pub_keys}")
   fi
 
   local dl_out new_path
