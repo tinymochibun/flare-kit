@@ -283,53 +283,46 @@ render_preview_card() {
       is_repo_cached "${repo}" && status_str+="${C}[CACHED ON DRIVE]${R}"
 
       printf '%s%s%s  %s\n' "${B}" "${name}" "${R}" "${status_str}"
-      [[ -n "${desc}" ]] && printf '%s%s%s\n' "${D}" "${desc}" "${R}"
-      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-      printf '  %s%-15s%s %s  %s(Profile Date: %s)%s\n' "${C}" "Flare Version" "${R}" "${fver}" "${D}" "${pdate}" "${R}"
-      printf '  %s%-15s%s %s @ %s\n' "${C}" "Repository" "${R}" "${repo}" "${rev}"
-      printf '  %s%-15s%s %s  (GPUs: %s · Concurrency: %s · MTP: %s%s)\n' \
-        "${C}" "Deployment" "${R}" "${dep}" "${gpus}" "${conc}" "${mtp}" "$([[ "${mtpa}" == "1" ]] && echo " adaptive" || true)"
-      [[ -n "${qual}" ]] && printf '  %s%-15s%s %s\n' "${C}" "Quality" "${R}" "${qual}"
+      printf '%s──────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+      printf '  %s%-11s%s %s  %s(%s)%s\n' "${C}" "Flare" "${R}" "${fver}" "${D}" "${pdate}" "${R}"
+      printf '  %s%-11s%s %s @ %s\n' "${C}" "Repo" "${R}" "${repo}" "${rev}"
+      printf '  %s%-11s%s %s · GPUs %s · C=%s · MTP=%s\n' "${C}" "Deploy" "${R}" "${dep}" "${gpus}" "${conc}" "${mtp}"
+      [[ -n "${qual}" ]] && printf '  %s%-11s%s %s\n' "${C}" "Quality" "${R}" "${qual}"
 
-      printf '\n%sMemory & Storage Placement%s\n' "${B}" "${R}"
-      if [[ -n "${vram}" ]]; then
-        printf '  %s%-15s%s %s\n' "${Y}" "Per GPU VRAM" "${R}" "${vram}"
-      fi
+      printf '\n'
+      [[ -n "${vram}" ]] && printf '  %s%-11s%s %s\n' "${Y}" "GPU VRAM" "${R}" "${vram}"
       if [[ -n "${ram}" ]]; then
-        printf '  %s%-15s%s %s\n' "${Y}" "Experts in RAM" "${R}" "${ram}"
+        printf '  %s%-11s%s %s\n' "${Y}" "RAM Experts" "${R}" "${ram}"
       elif [[ -n "${pram}" ]]; then
-        printf '  %s%-15s%s pool_vram=%s / pool_ram=%s\n' "${Y}" "Experts in RAM" "${R}" "${pvram}" "${pram}"
+        printf '  %s%-11s%s pool %s / %s\n' "${Y}" "RAM Experts" "${R}" "${pvram}" "${pram}"
       else
-        printf '  %s%-15s%s 0 GiB (resident)\n' "${Y}" "Experts in RAM" "${R}"
+        printf '  %s%-11s%s 0 GiB\n' "${Y}" "RAM Experts" "${R}"
       fi
       if [[ -n "${disk}" ]]; then
-        printf '  %s%-15s%s %s\n' "${Y}" "On Disk" "${R}" "${disk}"
+        printf '  %s%-11s%s %s\n' "${Y}" "Disk" "${R}" "${disk}"
       else
-        printf '  %s%-15s%s Engram=%s (cache %s) · Prefix RAM=%s\n' "${Y}" "On Disk" "${R}" "${estor}" "${ecache}" "${pcache}"
+        printf '  %s%-11s%s Engram %s (%s) · Prefix %s\n' "${Y}" "Disk" "${R}" "${estor}" "${ecache}" "${pcache}"
       fi
-      [[ -n "${kv}" ]]  && printf '  %s%-15s%s %s\n' "${Y}" "KV Cache" "${R}" "${kv}"
-      [[ -n "${pwr}" ]] && printf '  %s%-15s%s %s\n' "${Y}" "Power / Host" "${R}" "${pwr}"
+      [[ -n "${kv}" ]]  && printf '  %s%-11s%s %s\n' "${Y}" "KV Cache" "${R}" "${kv}"
+      [[ -n "${pwr}" ]] && printf '  %s%-11s%s %s\n' "${Y}" "Power" "${R}" "${pwr}"
 
       if [[ -n "${b_short}${b_code}${b_pf}${b_conc}" ]]; then
-        printf '\n%sBenchmarks%s\n' "${B}" "${R}"
-        [[ -n "${b_short}" ]] && printf '  %s%-15s%s %s\n' "${G}" "Short Chat" "${R}" "${b_short}"
-        [[ -n "${b_code}" ]]  && printf '  %s%-15s%s %s\n' "${G}" "Decode (C=1)" "${R}" "${b_code}"
-        [[ -n "${b_pf}" ]]    && printf '  %s%-15s%s %s\n' "${G}" "Prefill" "${R}" "${b_pf}"
-        [[ -n "${b_conc}" ]]  && printf '  %s%-15s%s %s\n' "${G}" "Concurrent" "${R}" "${b_conc}"
+        printf '\n'
+        [[ -n "${b_short}" ]] && printf '  %s%-11s%s %s\n' "${G}" "Short" "${R}" "${b_short}"
+        [[ -n "${b_code}" ]]  && printf '  %s%-11s%s %s\n' "${G}" "Decode" "${R}" "${b_code}"
+        [[ -n "${b_pf}" ]]    && printf '  %s%-11s%s %s\n' "${G}" "Prefill" "${R}" "${b_pf}"
+        [[ -n "${b_conc}" ]]  && printf '  %s%-11s%s %s\n' "${G}" "Batch" "${R}" "${b_conc}"
       fi
       ;;
     CUSTOM:*)
-      printf '%s+ Custom Hugging Face Repo%s\n' "${B}" "${R}"
-      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-      printf '  Prompts for any Hugging Face FLARE repo (e.g. owner/model-FLARE),\n'
-      printf '  auto-fetches gb202/publisher.json & deployments, saves a reusable\n'
-      printf '  profile into %s, purges old cores, and switches cleanly.\n' "${PROFILES_DIR}"
+      printf '%s+ Custom HF Repo%s\n' "${B}" "${R}"
+      printf '%s──────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
+      printf '  Switch to any HF FLARE repo (auto-fetches publisher & deployments)\n'
+      printf '  and saves it as a profile in %s.\n' "${PROFILES_DIR}"
       ;;
     REVERT:*)
-      printf '%s<< Revert to Saved Config Snapshot%s\n' "${B}" "${R}"
-      printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-      printf '  Opens an fzf picker over saved /etc/hyperflare/hyperflare.env snapshots.\n'
-      printf '  Restores config, cleans drive, re-fetches prior core, and restarts.\n\n'
+      printf '%s<< Revert Config%s\n' "${B}" "${R}"
+      printf '%s──────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
       list_history | sed 's/^/  /'
       ;;
     *)
@@ -804,9 +797,9 @@ case "${MODE}" in
         MENU_ENTRIES+=("PROFILE:${f}"$'\t'"$(printf '%-26s %s%s' "${name}" "${flags}" "${desc}")")
       done
     fi
-    MENU_ENTRIES+=("CUSTOM:"$'\t'"$(printf '%-26s %s' '+ custom-hf-repo' 'Enter any Hugging Face FLARE repo (auto-detects publisher & deployments)')")
+    MENU_ENTRIES+=("CUSTOM:"$'\t'"$(printf '%-26s %s' '+ custom-hf-repo' 'Ad-hoc HF FLARE repo')")
     if [[ -d "${HISTORY_DIR}" ]] && find "${HISTORY_DIR}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q .; then
-      MENU_ENTRIES+=("REVERT:"$'\t'"$(printf '%-26s %s' '<< revert-config' 'Restore a previous saved /etc/hyperflare/hyperflare.env snapshot')")
+      MENU_ENTRIES+=("REVERT:"$'\t'"$(printf '%-26s %s' '<< revert-config' 'Restore previous config')")
     fi
 
     SELF_BIN="${BASH_SOURCE[0]}"
