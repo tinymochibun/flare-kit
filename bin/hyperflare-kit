@@ -145,7 +145,9 @@ cmd_status() {
   echo "Kit repo    : ${KIT_DIR:-<unconfigured>}"
   echo "Flare bin   : $("${flare_bin}" --version 2>/dev/null || echo "<missing>")"
   echo "Active model: ${cur_repo} (${cur_dep}, GPUs=${cur_gpus})"
-  echo "Service     : $(systemctl is-active "${SERVICE}" 2>/dev/null || echo "not installed")"
+  local svc_state
+  svc_state="$(systemctl is-active "${SERVICE}" 2>/dev/null || true)"
+  echo "Service     : ${svc_state:-not installed}"
   if mountpoint -q "${mount_dir}" 2>/dev/null; then
     echo "Models drive: $(df -h "${mount_dir}" | awk 'NR==2{printf "%s used / %s free (%s of %s)", $3, $4, $5, $2}')"
   else
