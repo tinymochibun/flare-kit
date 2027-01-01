@@ -24,7 +24,6 @@ MODEL_SPEC="${MODEL_SPEC:-}"
 MODEL_REVISION="${MODEL_REVISION:-gb202}"
 MODEL_FILENAME="${MODEL_FILENAME:-model.safetensors}"
 PUBLISHER_NS="${PUBLISHER_NS-local-inference-lab}"
-PUBLISHER_KEY="${PUBLISHER_KEY-937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1}"
 PUBLISHER_KEYS="${PUBLISHER_KEYS:-}"
 
 GPUS="${GPUS:-0,1}"
@@ -173,16 +172,30 @@ if [[ "${BYPASS_PERFORMANCE_CHECK}" == "1" ]]; then
   ARGS+=(--bypass-performance-check)
 fi
 
-# Use offline mode if target model is already cached; otherwise download & trust publisher unattended.
+# Never auto-approve publishers unattended: require explicit interactive trust via `sudo fkit trust`.
+IS_TRUSTED=0
+if [[ -r "${TRUST_STORE}" ]]; then
+  if [[ -n "${PUBLISHER_NS}" ]]; then
+    grep -qF "namespace = \"${PUBLISHER_NS}\"" "${TRUST_STORE}" 2>/dev/null && IS_TRUSTED=1
+  else
+    grep -qF '[[trusted]]' "${TRUST_STORE}" 2>/dev/null && IS_TRUSTED=1
+  fi
+fi
+
+if [[ "${DRY_RUN:-0}" != "1" && "${IS_TRUSTED}" -eq 0 ]]; then
+  echo "ERROR: Publisher '${PUBLISHER_NS:-${MODEL_REPO%%/*}}' is not trusted yet in ${TRUST_STORE}." >&2
+  echo "       Review and approve its signing key interactively, then start the service:" >&2
+  echo "         sudo fkit trust" >&2
+  echo "         sudo systemctl start hyperflare" >&2
+  exit "${EX_CONFIG}"
+fi
+
+# Use offline mode if target model is already cached; otherwise fetch online (requires trusted key).
 # OFFLINE=auto (default) | 1 (force cached core) | 0 (force online fetch/refresh)
 WANT_OFFLINE="${OFFLINE:-auto}"
 case "${WANT_OFFLINE}" in
   1) ARGS+=(--offline) ;;
-  0)
-    if [[ -n "${PUBLISHER_NS}" && -n "${PUBLISHER_KEY}" ]]; then
-      ARGS+=(--dangerously-accept-publisher "${PUBLISHER_NS}" --dangerously-approve-key "${PUBLISHER_KEY}")
-    fi
-    ;;
+  0) ;;
   *)
     IS_CACHED=0
     if [[ -n "${MODEL_SPEC}" ]]; then
@@ -190,19 +203,8 @@ case "${WANT_OFFLINE}" in
     elif [[ -d "${MODEL_DIR}/cores/origins" ]] && grep -qF "${MODEL_REPO}" "${MODEL_DIR}/cores/origins"/* 2>/dev/null; then
       IS_CACHED=1
     fi
-    IS_TRUSTED=1
-    if [[ -n "${PUBLISHER_NS}" && -n "${PUBLISHER_KEY}" ]]; then
-      if [[ ! -r "${TRUST_STORE}" ]] || ! grep -qF "${PUBLISHER_KEY}" "${TRUST_STORE}" 2>/dev/null; then
-        IS_TRUSTED=0
-      fi
-    fi
-    if [[ "${IS_CACHED}" -eq 1 && "${IS_TRUSTED}" -eq 1 ]]; then
+    if [[ "${IS_CACHED}" -eq 1 ]]; then
       ARGS+=(--offline)
-    elif [[ -n "${PUBLISHER_NS}" && -n "${PUBLISHER_KEY}" ]]; then
-      ARGS+=(
-        --dangerously-accept-publisher "${PUBLISHER_NS}"
-        --dangerously-approve-key "${PUBLISHER_KEY}"
-      )
     fi
     ;;
 esac

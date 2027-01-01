@@ -13,6 +13,10 @@ Nothing is installed into `/home/*`: all binaries live in `/usr/local/bin`, mach
 sudo ./scripts/install.sh --user <username> --no-start
 sudo reboot
 
+# After reboot, review & approve the model publisher's signing key interactively (no auto-trust), then start:
+sudo fkit trust
+sudo systemctl start hyperflare
+
 # Or specify the models disk explicitly:
 sudo ./scripts/install.sh --user <username> --disk /dev/sdc1 --no-start
 
@@ -20,7 +24,7 @@ sudo ./scripts/install.sh --user <username> --disk /dev/sdc1 --no-start
 sudo ./scripts/install.sh --user <username> --skip-storage --skip-dma-check --no-start
 ```
 
-If `/mnt/models` already has the core cached, `hyperflare.service` auto-starts on boot in ~20s with zero re-download.
+If `/mnt/models` already has the core cached and trusted in `trust.toml`, `hyperflare.service` auto-starts on boot in ~20s with zero re-download.
 
 Or run any step individually:
 
@@ -78,14 +82,19 @@ Dedicated models drive sizing (format with `sudo mkfs.ext4 -m 1 -L models /dev/s
 - **Recommended (`600 GiB – 1 TB`):** at `>= 600 GiB`, same-family switches reuse ~185–200 GiB of hardlinked Engram blobs before purging the old core (much faster downloads).
 
 ```bash
-# Check active profile health, every model endpoint, VRAM/RAM/drive, & auto-show logs on error
+# Check active profile health, trust status, every model endpoint, VRAM/RAM/drive, & auto-show logs on error
 fkit status
+
+# Interactively review & trust the active model's publisher signing key (no auto-trust)
+sudo fkit trust                 # shows Flare's native signing-key & license prompt, saves trust.toml
+fkit trust list                 # list currently trusted publishers & fingerprints
+sudo fkit trust revoke <FP>     # revoke a trusted signing key fingerprint
 
 # Pull latest curated profiles & tools from this repo
 sudo fkit update                # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
 sudo fkit update --all          # also update official flare binary + current core delta
 
-# Open interactive fzf picker over saved profiles
+# Open interactive fzf picker over saved profiles (prompts to trust new publishers interactively)
 sudo fkit switch
 
 # Quick commands

@@ -5,6 +5,7 @@
 # Usage:
 #   fkit status                    # check active profile, endpoints, GPUs, drive, & auto-show logs on error
 #   sudo fkit switch [PROFILE]     # interactive fzf model switcher (or direct profile switch)
+#   sudo fkit trust [list|revoke]  # interactively review & trust the active model's signing key
 #   sudo fkit update [--all]       # git pull kit repo & sync profiles + /usr/local/bin tools
 #   fkit logs [-f] [-n N]          # show hyperflare.service journald logs
 #   fkit list                      # list saved model profiles
@@ -36,6 +37,8 @@ Commands:
   status [--logs N]           Check active profile health: service state, every model HTTP endpoint,
                               VRAM/RAM/drive usage; automatically shows error logs if anything is unhealthy.
   switch [PROFILE|options]    Launch interactive fzf profile switcher (or switch directly to PROFILE).
+  trust [list|revoke <FP>]    Interactively review & approve the active model's publisher signing key
+                              into trust.toml (no auto-trust). Use 'list' or 'revoke <FINGERPRINT>' to manage.
   update [--all] [--no-pull]  Pull latest flare-kit from git and sync all profiles & tools.
                               Pass --all to also update the official flare binary + active core delta.
   logs [-f] [-n N]            Show hyperflare.service logs from journald (default: last 50 lines).
@@ -163,6 +166,247 @@ cmd_logs() {
   exec journalctl "${args[@]}"
 }
 
+resolve_svc_user() {
+  local u
+  u="$(systemctl show -p User --value "${SERVICE}" 2>/dev/null || true)"
+  printf '%s' "${u:-${SUDO_USER:-$(id -un)}}"
+}
+
+cmd_trust() {
+  local action="accept" no_hint=0
+  if [[ $# -gt 0 ]]; then
+    case "$1" in
+      list|ls) action="list"; shift ;;
+      revoke)  action="revoke"; shift ;;
+      --no-hint) no_hint=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option for trust: $1" >&2; usage; exit 1 ;;
+    esac
+  fi
+  while [[ $# -gt 0 && "${action}" == "accept" ]]; do
+    case "$1" in
+      --no-hint) no_hint=1; shift ;;
+      *) echo "Unknown option for trust: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  local mount_dir="/mnt/models" model_dir="/mnt/models/hyperflare" flare_bin="/usr/local/bin/flare"
+  local model_repo="" model_rev="gb202" model_file="model.safetensors"
+  local gpus="0,1" dep="gb202-tp2" pub_keys=""
+  if [[ -r "${ENV_FILE}" ]]; then
+    mount_dir="$(get_kv "${ENV_FILE}" MOUNT_DIR /mnt/models)"
+    model_dir="$(get_kv "${ENV_FILE}" MODEL_DIR "${mount_dir}/hyperflare")"
+    flare_bin="$(get_kv "${ENV_FILE}" FLARE_BIN /usr/local/bin/flare)"
+    model_repo="$(get_kv "${ENV_FILE}" MODEL_REPO '')"
+    model_rev="$(get_kv "${ENV_FILE}" MODEL_REVISION gb202)"
+    model_file="$(get_kv "${ENV_FILE}" MODEL_FILENAME model.safetensors)"
+    gpus="$(get_kv "${ENV_FILE}" GPUS '0,1')"
+    dep="$(get_kv "${ENV_FILE}" DEPLOYMENT gb202-tp2)"
+    pub_keys="$(get_kv "${ENV_FILE}" PUBLISHER_KEYS '')"
+  fi
+  local trust_store="${model_dir}/.config/flare/trust.toml"
+
+  if [[ "${action}" == "list" ]]; then
+    echo "Trust store: ${trust_store}"
+    if [[ ! -r "${trust_store}" ]] || ! grep -qF '[[trusted]]' "${trust_store}" 2>/dev/null; then
+      echo "  (no trusted publishers yet — run 'sudo fkit trust' to review and approve)"
+      return 0
+    fi
+    python3 - "${trust_store}" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    data = tomllib.load(f)
+for entry in data.get("trusted", []):
+    print(f"  - {entry.get('namespace', '?')} ({entry.get('name', '?')})")
+    print(f"      fingerprint : {entry.get('fingerprint', '?')}")
+    print(f"      identity    : {entry.get('identity', '?')}")
+PY
+    return 0
+  fi
+
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: run with sudo: sudo fkit trust ${action/accept/}" >&2
+    exit 1
+  fi
+  [[ -x "${flare_bin}" ]] || { echo "ERROR: flare binary not found: ${flare_bin}" >&2; exit 1; }
+  mountpoint -q "${mount_dir}" || { echo "ERROR: ${mount_dir} is not mounted." >&2; exit 1; }
+
+  local svc_user
+  svc_user="$(resolve_svc_user)"
+
+  if [[ "${action}" == "revoke" ]]; then
+    local fp="${1:-}"
+    if [[ -z "${fp}" ]]; then
+      echo "Usage: sudo fkit trust revoke <FINGERPRINT>" >&2
+      echo "Run 'fkit trust list' to see trusted fingerprints." >&2
+      exit 1
+    fi
+    if [[ -n "${svc_user}" && "${svc_user}" != "root" ]]; then
+      sudo -u "${svc_user}" -H "${flare_bin}" trust revoke "${fp}" --trust-store "${trust_store}"
+    else
+      "${flare_bin}" trust revoke "${fp}" --trust-store "${trust_store}"
+    fi
+    return 0
+  fi
+
+  # Interactive review & approval via Flare's native signing-key acceptance prompt
+  if [[ ! -t 0 || ! -t 2 ]]; then
+    echo "ERROR: 'fkit trust' must be run in an interactive terminal." >&2
+    exit 1
+  fi
+  [[ -n "${model_repo}" ]] || { echo "ERROR: MODEL_REPO is empty in ${ENV_FILE}." >&2; exit 1; }
+
+  local -a cmd=(
+    "${flare_bin}" run "${model_repo}"
+    --trust-store "${trust_store}"
+    --revision "${model_rev}"
+    --filename "${model_file}"
+    --core-cache "${model_dir}/cores"
+    --cache-dir "${model_dir}/cache"
+    --gpus "${gpus}"
+    --deployment "${dep}"
+    --bypass-performance-check
+  )
+  if [[ -n "${pub_keys}" && -r "${pub_keys}" ]]; then
+    cmd+=(--publisher-keys "${pub_keys}")
+  fi
+
+  if [[ -n "${svc_user}" && "${svc_user}" != "root" ]]; then
+    sudo -u "${svc_user}" -H mkdir -p "$(dirname "${trust_store}")" "${model_dir}/cores" "${model_dir}/cache"
+    cmd=(sudo -u "${svc_user}" -H "${cmd[@]}")
+  else
+    mkdir -p "$(dirname "${trust_store}")" "${model_dir}/cores" "${model_dir}/cache"
+  fi
+
+  echo "==> [fkit] Interactive publisher review for ${model_repo} @ ${model_rev}"
+  echo "    Trust store: ${trust_store}"
+  echo
+
+  # Run Flare in a PTY passing all terminal I/O through directly, and stop Flare
+  # right after trust acceptance (before GPU weight allocation/loading).
+  # Note: use `python3 -c` (not a heredoc) so stdin stays attached to the user's real TTY.
+  local py_script
+  py_script="$(cat <<'PY'
+import fcntl, hashlib, os, pty, select, signal, sys, termios, tty
+
+trust_path = sys.argv[1]
+cmd = sys.argv[2:]
+
+def file_digest(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+before = file_digest(trust_path)
+stdin_fd = sys.stdin.fileno()
+stdout_fd = sys.stdout.fileno()
+old_tty = termios.tcgetattr(stdin_fd)
+
+def sync_winsize(pty_fd):
+    try:
+        ws = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, b"\x00" * 8)
+        fcntl.ioctl(pty_fd, termios.TIOCSWINSZ, ws)
+    except OSError:
+        pass
+
+pid, master_fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+
+sync_winsize(master_fd)
+signal.signal(signal.SIGWINCH, lambda *_: sync_winsize(master_fd))
+
+stopped_early = False
+already_trusted = False
+accepted_new = False
+tail_buf = b""
+status = 0
+
+try:
+    tty.setraw(stdin_fd)
+    while True:
+        cur = file_digest(trust_path)
+        if not stopped_early and cur is not None and cur != before:
+            accepted_new = True
+            stopped_early = True
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        rlist, _, _ = select.select([stdin_fd, master_fd], [], [], 0.05)
+        if stdin_fd in rlist:
+            data = os.read(stdin_fd, 1024)
+            if not data:
+                break
+            os.write(master_fd, data)
+        if master_fd in rlist:
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            os.write(stdout_fd, data)
+            tail_buf = (tail_buf + data)[-4096:]
+            if not stopped_early and (b"Prepare model." in tail_buf or b"Initialize GPUs." in tail_buf):
+                cur = file_digest(trust_path)
+                if cur is not None and cur != before:
+                    accepted_new = True
+                else:
+                    already_trusted = True
+                stopped_early = True
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            status = st
+            break
+    if wpid != pid:
+        _, status = os.waitpid(pid, 0)
+finally:
+    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+
+if accepted_new:
+    sys.exit(0)
+if already_trusted:
+    sys.exit(10)
+if os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+sys.exit(1)
+PY
+)"
+  local rc=0
+  python3 -c "${py_script}" "${trust_store}" "${cmd[@]}" || rc=$?
+
+  if [[ "${rc}" -eq 0 ]]; then
+    echo
+    echo "[OK] Signing key saved to ${trust_store}."
+    if [[ "${no_hint}" -eq 0 ]] && ! systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
+      echo "Start the service with: sudo systemctl start ${SERVICE}"
+    fi
+    return 0
+  elif [[ "${rc}" -eq 10 ]]; then
+    echo
+    echo "[OK] Publisher is already trusted in ${trust_store}."
+    if [[ "${no_hint}" -eq 0 ]] && ! systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
+      echo "Start the service with: sudo systemctl start ${SERVICE}"
+    fi
+    return 0
+  else
+    echo
+    echo "Publisher was not trusted (exit ${rc})." >&2
+    return "${rc}"
+  fi
+}
+
 probe_endpoint() {
   local label="$1" port="$2"
   local resp model_id
@@ -190,7 +434,7 @@ cmd_status() {
 
   local flare_bin="/usr/local/bin/flare"
   local mount_dir="/mnt/models"
-  local cur_repo="<unset>" cur_dep="<unset>" cur_gpus="0,1" port="8000" extra_insts=""
+  local cur_repo="<unset>" cur_dep="<unset>" cur_gpus="0,1" port="8000" extra_insts="" pub_ns=""
   if [[ -r "${ENV_FILE}" ]]; then
     flare_bin="$(get_kv "${ENV_FILE}" FLARE_BIN /usr/local/bin/flare)"
     mount_dir="$(get_kv "${ENV_FILE}" MOUNT_DIR /mnt/models)"
@@ -199,7 +443,11 @@ cmd_status() {
     cur_gpus="$(get_kv "${ENV_FILE}" GPUS '0,1')"
     port="$(get_kv "${ENV_FILE}" PORT '8000')"
     extra_insts="$(get_kv "${ENV_FILE}" EXTRA_INSTANCES '')"
+    pub_ns="$(get_kv "${ENV_FILE}" PUBLISHER_NS '')"
   fi
+  local model_dir="${mount_dir}/hyperflare"
+  [[ -r "${ENV_FILE}" ]] && model_dir="$(get_kv "${ENV_FILE}" MODEL_DIR "${mount_dir}/hyperflare")"
+  local trust_store="${model_dir}/.config/flare/trust.toml"
 
   # Identify active profile name if matching a saved profile
   local active_profile="(custom)"
@@ -235,6 +483,16 @@ cmd_status() {
   printf '  %s%-12s%s %s (%s, GPUs=%s)\n' "${C}" "Model" "${Z}" "${cur_repo}" "${cur_dep}" "${cur_gpus}"
   printf '  %s%-12s%s %s\n' "${C}" "Flare" "${Z}" "$("${flare_bin}" --version 2>/dev/null || echo "<missing>")"
   printf '  %s%-12s%s %s%s\n' "${C}" "Service" "${Z}" "${svc_badge}" "$([[ -n "${svc_since}" && "${svc_state}" == "active" ]] && printf ' %s(since %s)%s' "${D}" "${svc_since}" "${Z}" || true)"
+
+  local trust_badge="${Y}not trusted (run: sudo fkit trust)${Z}"
+  if [[ -r "${trust_store}" ]]; then
+    if [[ -n "${pub_ns}" ]]; then
+      grep -qF "namespace = \"${pub_ns}\"" "${trust_store}" 2>/dev/null && trust_badge="${G}trusted (${pub_ns})${Z}"
+    elif grep -qF '[[trusted]]' "${trust_store}" 2>/dev/null; then
+      trust_badge="${G}trusted${Z}"
+    fi
+  fi
+  printf '  %s%-12s%s %s\n' "${C}" "Trust" "${Z}" "${trust_badge}"
 
   if mountpoint -q "${mount_dir}" 2>/dev/null; then
     printf '  %s%-12s%s %s\n' "${C}" "Drive" "${Z}" "$(df -h "${mount_dir}" | awk 'NR==2{printf "%s used / %s free (%s of %s)", $3, $4, $5, $2}')"
@@ -294,6 +552,7 @@ shift
 case "${SUBCMD}" in
   status)  cmd_status "$@" ;;
   switch)  exec "$(resolve_switch_bin)" "$@" ;;
+  trust)   cmd_trust "$@" ;;
   update)  cmd_update "$@" ;;
   logs)    cmd_logs "$@" ;;
   list)    exec "$(resolve_switch_bin)" --list ;;

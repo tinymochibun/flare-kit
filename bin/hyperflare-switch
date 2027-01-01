@@ -551,7 +551,37 @@ EOF
     return 0
   fi
 
-  # 8. Start service and optionally wait for readiness
+  # 8. Verify publisher is trusted (never auto-trust; prompt interactively if needed)
+  local is_trusted=0
+  if [[ -r "${TRUST_STORE}" ]]; then
+    if [[ -n "${new_pub_ns}" ]]; then
+      grep -qF "namespace = \"${new_pub_ns}\"" "${TRUST_STORE}" 2>/dev/null && is_trusted=1
+    else
+      grep -qF '[[trusted]]' "${TRUST_STORE}" 2>/dev/null && is_trusted=1
+    fi
+  fi
+
+  if [[ "${is_trusted}" -eq 0 ]]; then
+    local fkit_bin="/usr/local/bin/fkit"
+    [[ -x "${fkit_bin}" ]] || fkit_bin="${SCRIPT_DIR}/fkit"
+    if [[ -t 0 && -t 2 && -x "${fkit_bin}" ]]; then
+      echo
+      echo "==> [hyperflare-switch] Publisher '${new_pub_ns:-${new_repo%%/*}}' is not trusted yet."
+      "${fkit_bin}" trust --no-hint || {
+        echo "Service left stopped. Run 'sudo fkit trust && sudo systemctl start ${SERVICE}' when ready." >&2
+        exit 1
+      }
+    else
+      echo
+      echo "==> [hyperflare-switch] Core downloaded, but publisher '${new_pub_ns:-${new_repo%%/*}}' is not trusted yet."
+      echo "    Review and trust it interactively, then start the service:"
+      echo "      sudo fkit trust"
+      echo "      sudo systemctl start ${SERVICE}"
+      return 0
+    fi
+  fi
+
+  # 9. Start service and optionally wait for readiness
   echo "==> [hyperflare-switch] Starting ${SERVICE}..."
   systemctl start "${SERVICE}"
   if [[ "${WAIT_SECS}" -gt 0 ]]; then
