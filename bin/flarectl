@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Unified control CLI for hyperflare-kit (status, switch, update, revert, logs).
+# Unified control CLI for hyperflare-kit (status, switch, update, logs, list).
 # Installed to /usr/local/bin/flarectl (symlinked from /usr/local/bin/hyperflare-kit)
 #
 # Usage:
 #   flarectl status                    # check active profile, endpoints, GPUs, drive, & auto-show logs on error
 #   sudo flarectl switch [PROFILE]     # interactive fzf model switcher (or direct profile switch)
 #   sudo flarectl update [--all]       # git pull kit repo & sync profiles + /usr/local/bin tools
-#   sudo flarectl revert [previous]    # revert to a previous saved config snapshot
 #   flarectl logs [-f] [-n N]          # show hyperflare.service journald logs
 #   flarectl list                      # list saved model profiles
-#   flarectl history                   # list saved revert snapshots
 set -euo pipefail
 
 KIT_CONF="${HYPERFLARE_KIT_CONF:-/etc/hyperflare/kit.conf}"
@@ -40,10 +38,8 @@ Commands:
   switch [PROFILE|options]    Launch interactive fzf profile switcher (or switch directly to PROFILE).
   update [--all] [--no-pull]  Pull latest hyperflare-kit from git and sync all profiles & tools.
                               Pass --all to also update the official flare binary + active core delta.
-  revert [TAG|previous]       Revert to a saved config snapshot (fzf picker if TAG omitted).
   logs [-f] [-n N]            Show hyperflare.service logs from journald (default: last 50 lines).
   list                        List all available model profiles.
-  history                     List saved config revert snapshots.
   -h, --help                  Show this help
 EOF
 }
@@ -299,10 +295,8 @@ case "${SUBCMD}" in
   status)  cmd_status "$@" ;;
   switch)  exec "$(resolve_switch_bin)" "$@" ;;
   update)  cmd_update "$@" ;;
-  revert)  exec "$(resolve_switch_bin)" --revert "$@" ;;
   logs)    cmd_logs "$@" ;;
   list)    exec "$(resolve_switch_bin)" --list ;;
-  history) exec "$(resolve_switch_bin)" --history ;;
   *)
     echo "Unknown command: ${SUBCMD}" >&2
     usage

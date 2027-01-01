@@ -36,8 +36,7 @@ Or run any step individually:
 - **Commands:** `/usr/local/bin/flare`, `/usr/local/bin/flarectl` *(symlinked as `hyperflare-kit`)*, `/usr/local/bin/hyperflare-run`, `/usr/local/bin/hyperflare-switch`, `/usr/local/bin/hyperflare-update`, `/usr/local/bin/hyperflare-fetch-binary`, `/usr/local/bin/nvidia-gpu-tune`, `/usr/local/bin/gpu-oc`, `/usr/local/bin/hyperflare-dma-check`, `/usr/local/bin/hyperflare-bench`
 - **Configs:**
   - `/etc/hyperflare/hyperflare.env` — active model, GPUs, VRAM/RAM pools, port, MTP settings
-  - `/etc/hyperflare/models.d/*.env` — saved model profiles for `hyperflare-switch`
-  - `/var/lib/hyperflare/history/` — automatic config snapshots for `hyperflare-switch --revert`
+  - `/etc/hyperflare/models.d/*.env` — saved model profiles for `flarectl switch`
   - `/etc/default/nvidia-gpu-tune` — persistence mode, power limit (`300W`), clock offsets (`+6000 MHz` mem)
 - **Systemd & udev:**
   - `/etc/systemd/system/nvidia-gpu-tune.service`
@@ -84,19 +83,16 @@ flarectl status
 sudo flarectl update                # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
 sudo flarectl update --all          # also update official flare binary + current core delta
 
-# Open interactive fzf picker (curated profiles + revert)
+# Open interactive fzf picker over saved profiles
 sudo flarectl switch
 
 # Quick commands
 flarectl logs -f                    # stream hyperflare.service journald logs
-flarectl list                       # list all curated + custom model profiles
-flarectl history                    # list saved revert snapshots
+flarectl list                       # list all saved model profiles
 sudo flarectl switch deepseek-v4.1-flash
-sudo flarectl revert                # fzf picker over saved config snapshots
-sudo flarectl revert previous       # one-shot revert to prior config & re-fetch core
 ```
 
-Every switch automatically snapshots `/etc/hyperflare/hyperflare.env` to `/var/lib/hyperflare/history/` before modifying anything, deletes old cores + caches from `/mnt/models` to keep the dedicated drive clean, downloads the new core, and restarts `hyperflare.service`.
+Every switch deletes old cores + caches from `/mnt/models` to keep the dedicated drive clean, downloads the new core, and restarts `hyperflare.service`.
 
 ## Upgrading & One-Command Delta Updates (`06-upgrade.sh` & `hyperflare-update`)
 

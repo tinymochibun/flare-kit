@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
-# Interactive (fzf) & CLI model switcher with clean drive reclamation and config revert.
+# Interactive (fzf) & CLI model switcher with clean drive reclamation.
 # Installed to /usr/local/bin/hyperflare-switch
 #
 # Usage:
-#   sudo hyperflare-switch                      # interactive fzf picker (profiles, custom HF repo, revert)
+#   sudo hyperflare-switch                      # interactive fzf picker over saved profiles
 #   sudo hyperflare-switch <profile-name>       # switch directly to /etc/hyperflare/models.d/<profile>.env
 #   sudo hyperflare-switch --repo OWNER/NAME    # fetch publisher key from HF, save profile, and switch
-#   sudo hyperflare-switch --revert [previous]  # revert config to a saved snapshot & re-fetch its core
 #   hyperflare-switch --list                    # list available model profiles
-#   hyperflare-switch --history                 # list saved revert snapshots
 set -euo pipefail
 
 ENV_FILE="${HYPERFLARE_ENV_FILE:-/etc/hyperflare/hyperflare.env}"
 PROFILES_DIR="${HYPERFLARE_PROFILES_DIR:-/etc/hyperflare/models.d}"
-HISTORY_DIR="${HYPERFLARE_HISTORY_DIR:-/var/lib/hyperflare/history}"
 SERVICE="${HYPERFLARE_SERVICE:-hyperflare}"
 LAUNCHER="${LAUNCHER_DST:-/usr/local/bin/hyperflare-run}"
 
@@ -30,7 +27,6 @@ CUSTOM_REPO=""
 CUSTOM_REVISION="gb202"
 CUSTOM_FILENAME="model.safetensors"
 CUSTOM_DEPLOYMENT=""
-REVERT_TARGET=""
 PURGE_OLD=1
 PURGE_FIRST=0
 DRY_RUN=0
@@ -44,16 +40,14 @@ usage() {
   cat <<EOF
 Usage: sudo $0 [PROFILE] [options]
 
-Switch the active Hyperflare model core cleanly on a dedicated models drive,
-removing old model cores/caches and keeping revertable config snapshots.
+Switch the active Hyperflare model profile cleanly on a dedicated models drive,
+removing old model cores/caches and starting the new profile.
 
 Commands:
-  (no args)                   Open interactive fzf selector (profiles, custom repo, revert)
+  (no args)                   Open interactive fzf selector over saved profiles
   <profile>                   Switch directly to a profile in ${PROFILES_DIR}
   --repo OWNER/NAME           Add & switch to any Hugging Face FLARE repo (auto-reads publisher.json)
-  --revert [TAG|previous]     Revert to a previous config snapshot (interactive fzf if TAG omitted)
   --list                      List available profiles and exit
-  --history                   List saved revert snapshots and exit
 
 Options:
   --revision REV              Revision/branch for --repo (default: gb202)
@@ -72,20 +66,11 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --list) MODE="list"; shift ;;
-    --history) MODE="history"; shift ;;
     --preview-entry) MODE="preview"; PREVIEW_ENTRY="${2:?missing value for --preview-entry}"; shift 2 ;;
     --repo) MODE="custom"; CUSTOM_REPO="${2:?missing value for --repo}"; shift 2 ;;
     --revision) CUSTOM_REVISION="${2:?missing value for --revision}"; shift 2 ;;
     --filename) CUSTOM_FILENAME="${2:?missing value for --filename}"; shift 2 ;;
     --deployment) CUSTOM_DEPLOYMENT="${2:?missing value for --deployment}"; shift 2 ;;
-    --revert)
-      MODE="revert"
-      if [[ -n "${2:-}" && "${2}" != -* ]]; then
-        REVERT_TARGET="$2"; shift 2
-      else
-        REVERT_TARGET=""; shift
-      fi
-      ;;
     --purge-first) PURGE_FIRST=1; PURGE_OLD=1; shift ;;
     --keep-old) PURGE_OLD=0; PURGE_FIRST=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -198,30 +183,6 @@ list_profiles() {
     is_repo_cached "${repo}" && flags+="[CACHED] "
     printf '%-26s %s%s\n' "${name}" "${flags}" "${desc}"
   done
-}
-
-list_history() {
-  local d tag repo dep when prev_tag=""
-  if [[ -L "${HISTORY_DIR}/previous" ]]; then
-    prev_tag="$(basename "$(readlink -f "${HISTORY_DIR}/previous")" 2>/dev/null || true)"
-  fi
-  if [[ ! -d "${HISTORY_DIR}" ]]; then
-    echo "No revert history found in ${HISTORY_DIR}."
-    return 0
-  fi
-  local found=0
-  for d in $(find "${HISTORY_DIR}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r); do
-    [[ -f "${d}/hyperflare.env" ]] || continue
-    found=1
-    tag="$(basename "${d}")"
-    repo="$(get_kv "${d}/hyperflare.env" MODEL_REPO '<unknown>')"
-    dep="$(get_kv "${d}/hyperflare.env" DEPLOYMENT '<unset>')"
-    when="$(cat "${d}/timestamp" 2>/dev/null || echo "${tag}")"
-    local mark=""
-    [[ "${tag}" == "${prev_tag}" ]] && mark="[PREVIOUS] "
-    printf '%-38s %s%s (%s)\n' "${tag}" "${mark}" "${repo}" "${dep}"
-  done
-  [[ "${found}" -eq 1 ]] || echo "No revert snapshots saved yet in ${HISTORY_DIR}."
 }
 
 resolve_hf_metadata() {
@@ -337,31 +298,8 @@ render_preview_card() {
         [[ -n "${b_conc}" ]]  && printf '  %s%-11s%s %s\n' "${G}" "Batch" "${R}" "${b_conc}"
       fi
       ;;
-    CUSTOM:*)
-      printf '%s+ Custom HF Repo%s\n' "${B}" "${R}"
-      printf '%s──────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-      printf '  Switch to any HF FLARE repo (auto-fetches publisher & deployments)\n'
-      printf '  and saves it as a profile in %s.\n' "${PROFILES_DIR}"
-      ;;
-    REVERT:*)
-      printf '%s<< Revert Config%s\n' "${B}" "${R}"
-      printf '%s──────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-      list_history | sed 's/^/  /'
-      ;;
     *)
-      if [[ -f "${entry}/hyperflare.env" ]]; then
-        local sf="${entry}/hyperflare.env"
-        printf '%sSaved Snapshot: %s%s\n' "${B}" "$(basename "${entry}")" "${R}"
-        printf '%s────────────────────────────────────────────────────────────────────────%s\n' "${D}" "${R}"
-        printf '  %s%-15s%s %s\n' "${C}" "Saved At" "${R}" "$(cat "${entry}/timestamp" 2>/dev/null || echo unknown)"
-        printf '  %s%-15s%s %s @ %s\n' "${C}" "Repository" "${R}" "$(get_kv "${sf}" MODEL_REPO '<unset>')" "$(get_kv "${sf}" MODEL_REVISION 'gb202')"
-        printf '  %s%-15s%s %s (GPUs: %s)\n' "${C}" "Deployment" "${R}" "$(get_kv "${sf}" DEPLOYMENT '<unset>')" "$(get_kv "${sf}" GPUS '0,1')"
-        printf '  %s%-15s%s Engram=%s/%s · Prefix=%s · Pool=%s/%s\n' "${C}" "Memory" "${R}" \
-          "$(get_kv "${sf}" ENGRAM_STORAGE disk)" "$(get_kv "${sf}" ENGRAM_CACHE 32G)" \
-          "$(get_kv "${sf}" PREFIX_CACHE_MEM 16G)" "$(get_kv "${sf}" POOL_VRAM '-')" "$(get_kv "${sf}" POOL_RAM '-')"
-      else
-        echo "${entry}"
-      fi
+      echo "${entry}"
       ;;
   esac
 }
@@ -446,20 +384,6 @@ purge_other_cores() {
   rm -rf "${MODEL_DIR}/prefix-cache"/* "${MODEL_DIR}/cache"/* 2>/dev/null || true
 }
 
-save_history_snapshot() {
-  local label="$1"
-  [[ -r "${ENV_FILE}" ]] || return 0
-  local stamp slug snap_dir
-  stamp="$(date +%Y%m%d-%H%M%S)"
-  slug="$(printf '%s' "${label}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//' | cut -c1-40)"
-  snap_dir="${HISTORY_DIR}/${stamp}_${slug:-config}"
-  mkdir -p "${snap_dir}"
-  cp -a "${ENV_FILE}" "${snap_dir}/hyperflare.env"
-  date -Iseconds > "${snap_dir}/timestamp"
-  ln -sfn "${snap_dir}" "${HISTORY_DIR}/previous"
-  echo "Saved config snapshot -> ${snap_dir}"
-}
-
 apply_profile_to_env() {
   local src_env="$1" dst_env="$2"
   local keys=(
@@ -485,7 +409,7 @@ apply_profile_to_env() {
 }
 
 perform_switch() {
-  local source_env="$1" source_label="$2" is_revert="${3:-0}"
+  local source_env="$1" source_label="$2"
 
   local new_repo new_rev new_file new_pub_ns new_pub_key new_dep new_gpus new_pool_vram new_pool_ram
   new_repo="$(get_kv "${source_env}" MODEL_REPO '')"
@@ -524,7 +448,7 @@ perform_switch() {
 
   cat <<EOF
 
-Switch Plan ($([[ "${is_revert}" -eq 1 ]] && echo "REVERT" || echo "SWITCH"))
+Switch Plan
   profile    : ${source_label}
   current    : ${CUR_REPO:-<unset>} (${CUR_DEPLOYMENT:-<unset>})
   target     : ${new_repo} @ ${new_rev}
@@ -542,11 +466,7 @@ EOF
     else
       cp "${source_env}" "${tmp_env}"
     fi
-    if [[ "${is_revert}" -eq 1 ]]; then
-      cp "${source_env}" "${tmp_env}"
-    else
-      apply_profile_to_env "${source_env}" "${tmp_env}"
-    fi
+    apply_profile_to_env "${source_env}" "${tmp_env}"
     local dry_bin="${LAUNCHER}"
     [[ -x "${dry_bin}" ]] || dry_bin="${SCRIPT_DIR}/hyperflare-run"
     echo
@@ -557,7 +477,7 @@ EOF
   fi
 
   if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: run with sudo to switch models (or pass --dry-run / --list / --history)." >&2
+    echo "ERROR: run with sudo to switch models (or pass --dry-run / --list)." >&2
     exit 1
   fi
 
@@ -570,16 +490,11 @@ EOF
     [[ "${reply}" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 1; }
   fi
 
-  # 1. Save current config for future revert (skip if reverting to avoid hiding previous)
-  local prev_label
-  prev_label="$(basename "${CUR_REPO:-previous}")"
-  save_history_snapshot "${prev_label}"
-
-  # 2. Stop running server so cores aren't locked in use
+  # 1. Stop running server so cores aren't locked in use
   echo "==> [hyperflare-switch] Stopping ${SERVICE}..."
   systemctl stop "${SERVICE}" 2>/dev/null || true
 
-  # 3. Purge before download when disk space is tight or --purge-first requested
+  # 2. Purge before download when disk space is tight or --purge-first requested
   local purged_before=0
   if [[ "${PURGE_OLD}" -eq 1 && "${cached_now}" -eq 0 ]]; then
     if [[ "${PURGE_FIRST}" -eq 1 || "${avail_gib}" -lt "${DELTA_SHARE_MIN_GIB}" ]]; then
@@ -588,14 +503,9 @@ EOF
     fi
   fi
 
-  # 4. Update /etc/hyperflare/hyperflare.env
-  if [[ "${is_revert}" -eq 1 ]]; then
-    cp -a "${source_env}" "${ENV_FILE}"
-    echo "Restored full config from ${source_env} -> ${ENV_FILE}"
-  else
-    apply_profile_to_env "${source_env}" "${ENV_FILE}"
-    echo "Applied profile ${source_label} -> ${ENV_FILE}"
-  fi
+  # 3. Update /etc/hyperflare/hyperflare.env
+  apply_profile_to_env "${source_env}" "${ENV_FILE}"
+  echo "Applied profile ${source_label} -> ${ENV_FILE}"
 
   # 5. Download / verify target core via flare download
   echo "==> [hyperflare-switch] Downloading ${new_repo} @ ${new_rev} (TP=${target_tp}, GPUs=${new_gpus})..."
@@ -629,8 +539,8 @@ EOF
   echo "==> [hyperflare-switch] Verifying launcher config..."
   local dry_line
   dry_line="$(DRY_RUN=1 "${LAUNCHER}" 2>&1 | tail -n1)"
-  if [[ "${dry_line}" != DRY_RUN:* ]]; then
-    echo "ERROR: launcher dry-run failed; service left stopped. Revert with: sudo hyperflare-switch --revert previous" >&2
+  if [[ "${dry_line}" != DRY_RUN* ]]; then
+    echo "ERROR: launcher dry-run failed; service left stopped." >&2
     exit 1
   fi
 
@@ -650,7 +560,6 @@ EOF
       if ! systemctl is-active --quiet "${SERVICE}"; then
         echo "ERROR: ${SERVICE} exited during startup." >&2
         journalctl -u "${SERVICE}" -n 40 --no-pager >&2 || true
-        echo "Revert with: sudo hyperflare-switch --revert previous" >&2
         exit 1
       fi
       if curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
@@ -664,7 +573,6 @@ EOF
     else
       echo "ERROR: ${SERVICE} did not become healthy within ${WAIT_SECS}s." >&2
       journalctl -u "${SERVICE}" -n 40 --no-pager >&2 || true
-      echo "Revert with: sudo hyperflare-switch --revert previous" >&2
       exit 1
     fi
   fi
@@ -736,40 +644,6 @@ EOF
   printf '%s' "${prof_path}"
 }
 
-handle_revert() {
-  local want="$1" snap_dir=""
-  if [[ "${want}" == "previous" ]]; then
-    snap_dir="$(readlink -f "${HISTORY_DIR}/previous" 2>/dev/null || true)"
-  elif [[ -n "${want}" ]]; then
-    snap_dir="${HISTORY_DIR}/${want}"
-  else
-    local -a hist_entries=()
-    local d tag repo dep prev_tag=""
-    [[ -L "${HISTORY_DIR}/previous" ]] && prev_tag="$(basename "$(readlink -f "${HISTORY_DIR}/previous")" 2>/dev/null || true)"
-    for d in $(find "${HISTORY_DIR}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r); do
-      [[ -f "${d}/hyperflare.env" ]] || continue
-      tag="$(basename "${d}")"
-      repo="$(get_kv "${d}/hyperflare.env" MODEL_REPO '<unknown>')"
-      dep="$(get_kv "${d}/hyperflare.env" DEPLOYMENT '<unset>')"
-      local mark=""
-      [[ "${tag}" == "${prev_tag}" ]] && mark="[PREVIOUS] "
-      hist_entries+=("${d}"$'\t'"$(printf '%-36s %s%s (%s)' "${tag}" "${mark}" "${repo}" "${dep}")")
-    done
-    if [[ "${#hist_entries[@]}" -eq 0 ]]; then
-      echo "ERROR: No saved revert snapshots found in ${HISTORY_DIR}." >&2
-      exit 1
-    fi
-    local self_bin="${BASH_SOURCE[0]}"
-    snap_dir="$(pick_with_fzf_or_select "Revert Hyperflare config (Enter to select, Esc to cancel):" "HYPERFLARE_ENV_FILE='${ENV_FILE}' HYPERFLARE_HISTORY_DIR='${HISTORY_DIR}' '${self_bin}' --preview-entry {1}" "${hist_entries[@]}")" || exit 0
-  fi
-
-  [[ -n "${snap_dir}" && -f "${snap_dir}/hyperflare.env" ]] || {
-    echo "ERROR: Revert snapshot not found: ${snap_dir:-<empty>}" >&2
-    exit 1
-  }
-  perform_switch "${snap_dir}/hyperflare.env" "revert:$(basename "${snap_dir}")" 1
-}
-
 # ---------- main ----------
 load_env_defaults
 
@@ -778,16 +652,8 @@ case "${MODE}" in
     list_profiles
     exit 0
     ;;
-  history)
-    list_history
-    exit 0
-    ;;
   preview)
     render_preview_card "${PREVIEW_ENTRY}"
-    exit 0
-    ;;
-  revert)
-    handle_revert "${REVERT_TARGET}"
     exit 0
     ;;
   profile)
@@ -798,12 +664,12 @@ case "${MODE}" in
       list_profiles >&2
       exit 1
     }
-    perform_switch "${PROF_FILE}" "$(basename "${PROF_FILE}" .env)" 0
+    perform_switch "${PROF_FILE}" "$(basename "${PROF_FILE}" .env)"
     exit 0
     ;;
   custom)
     PROF_FILE="$(build_custom_profile "${CUSTOM_REPO}" "${CUSTOM_REVISION}" "${CUSTOM_FILENAME}" "${CUSTOM_DEPLOYMENT}")"
-    perform_switch "${PROF_FILE}" "$(basename "${PROF_FILE}" .env)" 0
+    perform_switch "${PROF_FILE}" "$(basename "${PROF_FILE}" .env)"
     [[ "${DRY_RUN}" -eq 1 ]] && rm -f "${PROF_FILE}"
     exit 0
     ;;
@@ -822,34 +688,19 @@ case "${MODE}" in
         MENU_ENTRIES+=("PROFILE:${f}"$'\t'"$(printf '%-26s %s%s' "${name}" "${flags}" "${desc}")")
       done
     fi
-    if [[ -d "${HISTORY_DIR}" ]] && find "${HISTORY_DIR}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q .; then
-      MENU_ENTRIES+=("REVERT:"$'\t'"$(printf '%-26s %s' '<< revert-config' 'Restore previous config')")
-    fi
     if [[ "${#MENU_ENTRIES[@]}" -eq 0 ]]; then
-      echo "ERROR: No profiles found in ${PROFILES_DIR}. Run 'sudo hyperflare-kit update' first." >&2
+      echo "ERROR: No profiles found in ${PROFILES_DIR}. Run 'sudo flarectl update' first." >&2
       exit 1
     fi
 
     SELF_BIN="${BASH_SOURCE[0]}"
-    PREVIEW_CMD="HYPERFLARE_ENV_FILE='${ENV_FILE}' HYPERFLARE_PROFILES_DIR='${PROFILES_DIR}' HYPERFLARE_HISTORY_DIR='${HISTORY_DIR}' '${SELF_BIN}' --preview-entry {1}"
+    PREVIEW_CMD="HYPERFLARE_ENV_FILE='${ENV_FILE}' HYPERFLARE_PROFILES_DIR='${PROFILES_DIR}' '${SELF_BIN}' --preview-entry {1}"
 
     CHOICE="$(pick_with_fzf_or_select "Hyperflare Model Switcher | Active: ${CUR_REPO:-<unset>} (${CUR_DEPLOYMENT:-<unset>})" "${PREVIEW_CMD}" "${MENU_ENTRIES[@]}")" || exit 0
     case "${CHOICE}" in
       PROFILE:*)
         f="${CHOICE#PROFILE:}"
-        perform_switch "${f}" "$(basename "${f}" .env)" 0
-        ;;
-      CUSTOM:*)
-        read -r -p "Hugging Face repo (owner/name): " repo
-        [[ -n "${repo}" ]] || { echo "Aborted."; exit 1; }
-        read -r -p "Revision [gb202]: " rev
-        rev="${rev:-gb202}"
-        PROF_FILE="$(build_custom_profile "${repo}" "${rev}" "model.safetensors" "")"
-        perform_switch "${PROF_FILE}" "$(basename "${PROF_FILE}" .env)" 0
-        [[ "${DRY_RUN}" -eq 1 ]] && rm -f "${PROF_FILE}"
-        ;;
-      REVERT:*)
-        handle_revert ""
+        perform_switch "${f}" "$(basename "${f}" .env)"
         ;;
     esac
     ;;
