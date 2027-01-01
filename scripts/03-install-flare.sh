@@ -138,12 +138,16 @@ KIT_USER="${KIT_OWNER}"
 EOF
 chmod 0644 /etc/hyperflare/kit.conf
 
-# Install built-in model switcher profiles (always refresh kit-shipped profiles; custom profiles stay untouched)
+# Install built-in model switcher profiles and record manifest so retired kit profiles are pruned on update
 if [[ -d "${KIT_DIR}/config/models.d" ]]; then
   mkdir -p /etc/hyperflare/models.d
+  : > /etc/hyperflare/.kit-profiles
   for prof in "${KIT_DIR}/config/models.d"/*.env; do
     [[ -f "${prof}" ]] || continue
-    install -m 0644 "${prof}" "/etc/hyperflare/models.d/$(basename "${prof}")"
+    base="$(basename "${prof}")"
+    install -m 0644 "${prof}" "/etc/hyperflare/models.d/${base}"
+    printf '%s\n' "${base}" >> /etc/hyperflare/.kit-profiles
   done
+  chmod 0644 /etc/hyperflare/.kit-profiles
   echo "Synced built-in model profiles to /etc/hyperflare/models.d/"
 fi

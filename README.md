@@ -88,7 +88,7 @@ sudo hyperflare-kit switch
 hyperflare-kit status               # flare version, active model, service, GPUs, drive free space
 hyperflare-kit list                 # list all curated + custom model profiles
 hyperflare-kit history              # list saved revert snapshots
-sudo hyperflare-kit switch ds41-bvt41-254bpw-qad
+sudo hyperflare-kit switch deepseek-v4.1-flash
 sudo hyperflare-kit revert          # fzf picker over saved config snapshots
 sudo hyperflare-kit revert previous # one-shot revert to prior config & re-fetch core
 ```
