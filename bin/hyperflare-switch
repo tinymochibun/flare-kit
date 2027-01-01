@@ -354,7 +354,7 @@ pick_with_fzf_or_select() {
   local header="$1" preview_cmd="$2"
   shift 2
   local -a entries=("$@")
-  if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+  if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 2 ]]; then
     if [[ -n "${preview_cmd}" ]]; then
       printf '%s\n' "${entries[@]}" | fzf \
         --height=85% --border --reverse --ansi \
@@ -667,7 +667,7 @@ build_custom_profile() {
       IFS=',' read -r -a dep_arr <<< "${deps_csv}"
       if [[ "${#dep_arr[@]}" -eq 1 ]]; then
         dep="${dep_arr[0]}"
-      elif [[ -t 0 && -t 1 ]]; then
+      elif [[ -t 0 && -t 2 ]]; then
         local -a dep_entries=()
         local d
         for d in "${dep_arr[@]}"; do
