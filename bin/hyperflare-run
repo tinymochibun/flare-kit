@@ -29,9 +29,13 @@ PUBLISHER_KEYS="${PUBLISHER_KEYS:-}"
 
 GPUS="${GPUS:-0,1}"
 DEPLOYMENT="${DEPLOYMENT:-gb202-tp2}"
+# Optional per-GPU free VRAM reserve / limit (e.g. -8G when sharing GPUs with extra Flare instances)
+MEMORY_LIMIT="${MEMORY_LIMIT:-}"
 # Pooled offload is OPTIONAL: leave empty for the resident deployment (all MoE experts in VRAM).
 POOL_VRAM="${POOL_VRAM:-}"
 POOL_RAM="${POOL_RAM:-}"
+KV_CACHE_LIMIT="${KV_CACHE_LIMIT:-memory}"
+KV_CACHE_EXTEND="${KV_CACHE_EXTEND:-}"
 ENGRAM_STORAGE="${ENGRAM_STORAGE:-disk}"
 ENGRAM_CACHE="${ENGRAM_CACHE:-32G}"
 ENGRAM_WORKERS="${ENGRAM_WORKERS:-4}"
@@ -43,6 +47,12 @@ MTP_DRAFT_TOKENS="${MTP_DRAFT_TOKENS:-7}"
 MTP_ADAPTIVE="${MTP_ADAPTIVE:-1}"
 SCHEDULER_POLICY="${SCHEDULER_POLICY:-balanced}"
 BYPASS_PERFORMANCE_CHECK="${BYPASS_PERFORMANCE_CHECK:-1}"
+
+# Optional multi-instance Flare sidecars (e.g. ASR + TTS cores in VOICE_CORES_DIR).
+# Format: semicolon-separated "name|model|gpu|port|deployment|served_name|extra_flags"
+VOICE_CORES_DIR="${VOICE_CORES_DIR:-${MODEL_DIR}/voice-cores}"
+VOICE_TRUST_STORE="${VOICE_TRUST_STORE:-${MODEL_DIR}/.config/flare/voice-trust.toml}"
+EXTRA_INSTANCES="${EXTRA_INSTANCES:-}"
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
@@ -119,13 +129,21 @@ ARGS=(
   --embedding-table-cache-size "${ENGRAM_CACHE}"
   --embedding-table-workers "${ENGRAM_WORKERS}"
   --prefix-cache-memory "${PREFIX_CACHE_MEM}"
-  --kv-cache-limit memory
+  --kv-cache-limit "${KV_CACHE_LIMIT}"
   --max-concurrency "${MAX_CONCURRENCY}"
   --mtp-draft-tokens "${MTP_DRAFT_TOKENS}"
   --scheduler-policy "${SCHEDULER_POLICY}"
   --host "${HOST}"
   --port "${PORT}"
 )
+
+if [[ -n "${MEMORY_LIMIT}" ]]; then
+  ARGS+=(--memory-limit "${MEMORY_LIMIT}")
+fi
+
+if [[ -n "${KV_CACHE_EXTEND}" ]]; then
+  ARGS+=(--kv-cache-extend "${KV_CACHE_EXTEND}")
+fi
 
 if [[ -n "${PUBLISHER_KEYS}" && -r "${PUBLISHER_KEYS}" ]]; then
   ARGS+=(--publisher-keys "${PUBLISHER_KEYS}")
@@ -189,11 +207,128 @@ if [[ -n "${EXTRA_FLARE_ARGS:-}" ]]; then
   ARGS+=("${EXTRA_SPLIT[@]}")
 fi
 
+# Single-instance fast path (unchanged: exec directly into flare)
+if [[ -z "${EXTRA_INSTANCES}" ]]; then
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    printf 'DRY_RUN:'
+    printf ' %q' "${FLARE_BIN}" "${ARGS[@]}"
+    printf '\n'
+    exit 0
+  fi
+  exec "${FLARE_BIN}" "${ARGS[@]}"
+fi
+
+# --- Multi-instance supervisor path (primary LLM + voice/audio Flare cores) ---
+if [[ ! -d "${VOICE_CORES_DIR}" ]]; then
+  echo "ERROR: VOICE_CORES_DIR not found: ${VOICE_CORES_DIR}" >&2
+  exit "${EX_CONFIG}"
+fi
+EFFECTIVE_VOICE_TRUST="${VOICE_TRUST_STORE}"
+if [[ ! -r "${EFFECTIVE_VOICE_TRUST}" ]]; then
+  EFFECTIVE_VOICE_TRUST="${TRUST_STORE}"
+fi
+
+build_extra_args() {
+  local model="$1" gpu="$2" port="$3" dep="$4" served="$5" extra="$6"
+  EXTRA_CMD=(
+    run "${model}"
+    --trust-store "${EFFECTIVE_VOICE_TRUST}"
+    --core-cache "${VOICE_CORES_DIR}"
+    --offline
+    --gpus "${gpu}"
+    --deployment "${dep}"
+    --host "${HOST}"
+    --port "${port}"
+  )
+  if [[ -n "${served}" ]]; then
+    EXTRA_CMD+=(--served-model-name "${served}")
+  fi
+  if [[ -n "${extra}" ]]; then
+    # shellcheck disable=SC2206
+    local extra_arr=(${extra})
+    EXTRA_CMD+=("${extra_arr[@]}")
+  fi
+}
+
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   printf 'DRY_RUN:'
   printf ' %q' "${FLARE_BIN}" "${ARGS[@]}"
   printf '\n'
+  IFS=';' read -r -a INST_LIST <<< "${EXTRA_INSTANCES}"
+  for spec in "${INST_LIST[@]}"; do
+    [[ -n "${spec}" ]] || continue
+    IFS='|' read -r iname imodel igpu iport idep iserved iextra <<< "${spec}"
+    build_extra_args "${imodel}" "${igpu}" "${iport}" "${idep}" "${iserved}" "${iextra}"
+    printf 'DRY_RUN_EXTRA[%s]:' "${iname}"
+    printf ' %q' "${FLARE_BIN}" "${EXTRA_CMD[@]}"
+    printf '\n'
+  done
   exit 0
 fi
 
-exec "${FLARE_BIN}" "${ARGS[@]}"
+PIDS=()
+NAMES=()
+cleanup_all() {
+  trap - INT TERM EXIT
+  for p in "${PIDS[@]}"; do
+    kill "${p}" 2>/dev/null || true
+  done
+  for p in "${PIDS[@]}"; do
+    wait "${p}" 2>/dev/null || true
+  done
+}
+trap 'cleanup_all; exit 130' INT TERM
+trap cleanup_all EXIT
+
+wait_local_http() {
+  local name="$1" port="$2" pid="$3" timeout_s="${4:-180}"
+  local deadline=$((SECONDS + timeout_s))
+  while (( SECONDS < deadline )); do
+    if curl -fsS -m 2 "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1; then
+      echo "[OK] ${name} ready on :${port}"
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "ERROR: ${name} (pid ${pid}) exited before becoming ready on :${port}." >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "ERROR: ${name} timed out after ${timeout_s}s waiting for :${port}." >&2
+  return 1
+}
+
+echo "[1] Launching primary Flare instance on :${PORT}..."
+"${FLARE_BIN}" "${ARGS[@]}" &
+PRIMARY_PID=$!
+PIDS+=("${PRIMARY_PID}")
+NAMES+=("primary")
+wait_local_http "primary" "${PORT}" "${PRIMARY_PID}" 240
+
+IFS=';' read -r -a INST_LIST <<< "${EXTRA_INSTANCES}"
+EXTRA_PIDS=()
+EXTRA_NAMES=()
+EXTRA_PORTS=()
+for spec in "${INST_LIST[@]}"; do
+  [[ -n "${spec}" ]] || continue
+  IFS='|' read -r iname imodel igpu iport idep iserved iextra <<< "${spec}"
+  build_extra_args "${imodel}" "${igpu}" "${iport}" "${idep}" "${iserved}" "${iextra}"
+  echo "[+] Launching Flare instance '${iname}' (${imodel}) on GPU ${igpu} :${iport}..."
+  "${FLARE_BIN}" "${EXTRA_CMD[@]}" &
+  ep=$!
+  PIDS+=("${ep}")
+  NAMES+=("${iname}")
+  EXTRA_PIDS+=("${ep}")
+  EXTRA_NAMES+=("${iname}")
+  EXTRA_PORTS+=("${iport}")
+done
+
+for idx in "${!EXTRA_PIDS[@]}"; do
+  wait_local_http "${EXTRA_NAMES[$idx]}" "${EXTRA_PORTS[$idx]}" "${EXTRA_PIDS[$idx]}" 120
+done
+
+echo "All ${#PIDS[@]} Flare instances ready. Monitoring..."
+wait -n "${PIDS[@]}"
+rc=$?
+echo "ERROR: A managed Flare instance exited (code ${rc}); stopping remaining instances." >&2
+exit "${rc}"

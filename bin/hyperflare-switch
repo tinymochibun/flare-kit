@@ -115,12 +115,33 @@ get_kv() {
 
 set_kv() {
   local file="$1" key="$2" value="$3"
-  local esc="${value//|/\\|}"
-  if grep -qE "^[[:space:]]*${key}=" "${file}"; then
-    sed -i -E "s|^[[:space:]]*${key}=.*|${key}=${esc}|" "${file}"
-  else
-    printf '%s=%s\n' "${key}" "${value}" >> "${file}"
-  fi
+  python3 - "${file}" "${key}" "${value}" <<'PY'
+import re, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+if any(c in val for c in ' \t;|&#$\'"'):
+    encoded = '"' + val.replace('\\', '\\\\').replace('"', '\\"') + '"'
+else:
+    encoded = val
+line = f"{key}={encoded}\n"
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+pat = re.compile(rf"^\s*{re.escape(key)}=")
+replaced = False
+out = []
+for ln in lines:
+    if pat.match(ln):
+        if not replaced:
+            out.append(line)
+            replaced = True
+    else:
+        out.append(ln)
+if not replaced:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    out.append(line)
+with open(path, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
 }
 
 load_env_defaults() {
@@ -248,13 +269,14 @@ render_preview_card() {
     PROFILE:*)
       local f="${entry#PROFILE:}"
       [[ -f "${f}" ]] || { echo "Profile not found: ${f}"; return 0; }
-      local name desc pdate fver qual vram ram disk kv pwr b_short b_code b_pf b_conc
+      local name desc pdate fver qual vram ram disk kv pwr b_short b_code b_pf b_conc insts
       local repo rev dep gpus pvram pram estor ecache pcache conc mtp mtpa
       name="$(get_kv "${f}" PROFILE_NAME "$(basename "${f}" .env)")"
       desc="$(get_kv "${f}" PROFILE_DESC "")"
       pdate="$(get_kv "${f}" PROFILE_DATE "unknown")"
       fver="$(get_kv "${f}" PROFILE_FLARE_VERSION "v0.8.1+")"
       qual="$(get_kv "${f}" PROFILE_QUALITY "")"
+      insts="$(get_kv "${f}" PROFILE_INSTANCES "")"
       vram="$(get_kv "${f}" PROFILE_GPU_VRAM "")"
       ram="$(get_kv "${f}" PROFILE_EXPERTS_RAM "")"
       disk="$(get_kv "${f}" PROFILE_DISK "")"
@@ -287,7 +309,8 @@ render_preview_card() {
       printf '  %s%-11s%s %s  %s(%s)%s\n' "${C}" "Flare" "${R}" "${fver}" "${D}" "${pdate}" "${R}"
       printf '  %s%-11s%s %s @ %s\n' "${C}" "Repo" "${R}" "${repo}" "${rev}"
       printf '  %s%-11s%s %s · GPUs %s · C=%s · MTP=%s\n' "${C}" "Deploy" "${R}" "${dep}" "${gpus}" "${conc}" "${mtp}"
-      [[ -n "${qual}" ]] && printf '  %s%-11s%s %s\n' "${C}" "Quality" "${R}" "${qual}"
+      [[ -n "${insts}" ]] && printf '  %s%-11s%s %s\n' "${C}" "Instances" "${R}" "${insts}"
+      [[ -n "${qual}" ]]  && printf '  %s%-11s%s %s\n' "${C}" "Quality" "${R}" "${qual}"
 
       printf '\n'
       [[ -n "${vram}" ]] && printf '  %s%-11s%s %s\n' "${Y}" "GPU VRAM" "${R}" "${vram}"
@@ -442,10 +465,12 @@ apply_profile_to_env() {
   local keys=(
     MODEL_REPO MODEL_SPEC MODEL_REVISION MODEL_FILENAME
     PUBLISHER_NS PUBLISHER_KEY PUBLISHER_KEYS
-    GPUS DEPLOYMENT POOL_VRAM POOL_RAM
+    GPUS DEPLOYMENT MEMORY_LIMIT POOL_VRAM POOL_RAM
+    KV_CACHE_LIMIT KV_CACHE_EXTEND
     ENGRAM_STORAGE ENGRAM_CACHE ENGRAM_WORKERS ENGRAM_RESIDENT_SCALES
     PREFIX_CACHE_MEM MAX_CONCURRENCY
     MTP_DRAFT_TOKENS MTP_ADAPTIVE SCHEDULER_POLICY
+    VOICE_CORES_DIR VOICE_TRUST_STORE EXTRA_INSTANCES
     EXTRA_FLARE_ARGS
   )
   local k val
@@ -526,7 +551,7 @@ EOF
     [[ -x "${dry_bin}" ]] || dry_bin="${SCRIPT_DIR}/hyperflare-run"
     echo
     echo "==> [hyperflare-switch] --dry-run target argv:"
-    HYPERFLARE_ENV_FILE="${tmp_env}" DRY_RUN=1 "${dry_bin}" 2>&1 | grep '^DRY_RUN:' | sed 's/^/  /' || true
+    HYPERFLARE_ENV_FILE="${tmp_env}" DRY_RUN=1 "${dry_bin}" 2>&1 | grep -E '^DRY_RUN(_EXTRA\[[^]]+\])?:' | sed 's/^/  /' || true
     rm -f "${tmp_env}"
     return 0
   fi
