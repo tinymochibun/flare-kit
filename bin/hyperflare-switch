@@ -337,8 +337,8 @@ apply_profile_to_env() {
   local keys=(
     MODEL_REPO MODEL_SPEC MODEL_REVISION MODEL_FILENAME
     PUBLISHER_NS PUBLISHER_KEY PUBLISHER_KEYS
-    DEPLOYMENT POOL_VRAM POOL_RAM
-    ENGRAM_CACHE ENGRAM_WORKERS ENGRAM_RESIDENT_SCALES
+    GPUS DEPLOYMENT POOL_VRAM POOL_RAM
+    ENGRAM_STORAGE ENGRAM_CACHE ENGRAM_WORKERS ENGRAM_RESIDENT_SCALES
     PREFIX_CACHE_MEM MAX_CONCURRENCY
     MTP_DRAFT_TOKENS MTP_ADAPTIVE SCHEDULER_POLICY
     EXTRA_FLARE_ARGS
@@ -357,15 +357,19 @@ apply_profile_to_env() {
 perform_switch() {
   local source_env="$1" source_label="$2" is_revert="${3:-0}"
 
-  local new_repo new_rev new_file new_pub_ns new_pub_key new_dep new_pool_vram new_pool_ram
+  local new_repo new_rev new_file new_pub_ns new_pub_key new_dep new_gpus new_pool_vram new_pool_ram
   new_repo="$(get_kv "${source_env}" MODEL_REPO '')"
   new_rev="$(get_kv "${source_env}" MODEL_REVISION 'gb202')"
   new_file="$(get_kv "${source_env}" MODEL_FILENAME 'model.safetensors')"
   new_pub_ns="$(get_kv "${source_env}" PUBLISHER_NS 'local-inference-lab')"
   new_pub_key="$(get_kv "${source_env}" PUBLISHER_KEY '')"
   new_dep="$(get_kv "${source_env}" DEPLOYMENT 'gb202-tp2')"
+  new_gpus="$(get_kv "${source_env}" GPUS "${GPUS}")"
   new_pool_vram="$(get_kv "${source_env}" POOL_VRAM '')"
   new_pool_ram="$(get_kv "${source_env}" POOL_RAM '')"
+  local -a new_gpu_arr=()
+  IFS=',' read -r -a new_gpu_arr <<< "${new_gpus}"
+  local target_tp="${#new_gpu_arr[@]}"
 
   [[ -n "${new_repo}" ]] || { echo "ERROR: MODEL_REPO is empty in ${source_env}" >&2; exit 1; }
 
@@ -464,12 +468,12 @@ EOF
   fi
 
   # 5. Download / verify target core via flare download
-  echo "==> [hyperflare-switch] Downloading ${new_repo} @ ${new_rev} (TP=${TP_SIZE})..."
+  echo "==> [hyperflare-switch] Downloading ${new_repo} @ ${new_rev} (TP=${target_tp}, GPUs=${new_gpus})..."
   local dl_args=(
     download "${new_repo}"
     --revision "${new_rev}"
     --filename "${new_file}"
-    --tensor-parallel "${TP_SIZE}"
+    --tensor-parallel "${target_tp}"
     --core-cache "${MODEL_DIR}/cores"
     --cache-dir "${MODEL_DIR}/cache"
     --trust-store "${TRUST_STORE}"

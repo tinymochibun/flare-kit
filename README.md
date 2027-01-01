@@ -70,23 +70,27 @@ gpu-oc
 hyperflare-bench
 ```
 
-## Switching Models & Reverting (`hyperflare-switch`)
+## Switching Models, Updating Profiles & Reverting (`hyperflare-kit`)
 
 Dedicated models drive sizing (format with `sudo mkfs.ext4 -m 1 -L models /dev/sdX1` to reclaim 4% reserved blocks):
 - **Minimum (`500 GiB`):** fits 1× DeepSeek-V4.1-Flash core (`~377 GiB`) + prefix cache + staging; `hyperflare-switch` automatically purges old cores *before* downloading when `< 210 GiB` is free.
 - **Recommended (`600 GiB – 1 TB`):** at `>= 600 GiB`, same-family switches reuse ~185–200 GiB of hardlinked Engram blobs before purging the old core (much faster downloads).
 
 ```bash
-# Interactive fzf menu (pick a profile, enter a custom HF repo, or revert to a previous config)
-sudo hyperflare-switch
+# Pull latest curated profiles & helper tools from this repo
+sudo hyperflare-kit update          # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
+sudo hyperflare-kit update --all    # also update official flare binary + current core delta
 
-# Non-interactive direct switch / custom repo / revert
-hyperflare-switch --list                                             # list saved profiles
-hyperflare-switch --history                                          # list saved revert snapshots
-sudo hyperflare-switch ds41-bvt41-254bpw-qad                         # switch to a named profile
-sudo hyperflare-switch --repo local-inference-lab/<new-model-FLARE>  # auto-fetches publisher.json & saves profile
-sudo hyperflare-switch --revert                                      # fzf picker over saved config snapshots
-sudo hyperflare-switch --revert previous                             # one-shot revert to prior config & re-fetch core
+# Open interactive fzf picker (curated profiles, custom HF repo, or revert)
+sudo hyperflare-kit switch
+
+# Quick commands
+hyperflare-kit status               # flare version, active model, service, GPUs, drive free space
+hyperflare-kit list                 # list all curated + custom model profiles
+hyperflare-kit history              # list saved revert snapshots
+sudo hyperflare-kit switch ds41-bvt41-254bpw-qad
+sudo hyperflare-kit revert          # fzf picker over saved config snapshots
+sudo hyperflare-kit revert previous # one-shot revert to prior config & re-fetch core
 ```
 
 Every switch automatically snapshots `/etc/hyperflare/hyperflare.env` to `/var/lib/hyperflare/history/` before modifying anything, deletes old cores + caches from `/mnt/models` to keep the dedicated drive clean, downloads the new core, and restarts `hyperflare.service`.

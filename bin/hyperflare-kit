@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Top-level CLI for managing hyperflare-kit (pull profiles & tools, switch models with fzf, revert, status).
+# Installed to /usr/local/bin/hyperflare-kit
+#
+# Usage:
+#   sudo hyperflare-kit update [--all]     # git pull kit repo & sync all profiles + /usr/local/bin tools
+#   sudo hyperflare-kit switch [args...]   # interactive fzf model switcher (passes args to hyperflare-switch)
+#   sudo hyperflare-kit revert [TAG]       # revert to a previous saved config (passes to hyperflare-switch --revert)
+#   hyperflare-kit list                    # list installed model profiles
+#   hyperflare-kit history                 # list saved revert snapshots
+#   hyperflare-kit status                  # show flare version, active model, service status & drive free space
+set -euo pipefail
+
+KIT_CONF="${HYPERFLARE_KIT_CONF:-/etc/hyperflare/kit.conf}"
+ENV_FILE="${HYPERFLARE_ENV_FILE:-/etc/hyperflare/hyperflare.env}"
+PROFILES_DIR="${HYPERFLARE_PROFILES_DIR:-/etc/hyperflare/models.d}"
+SERVICE="${HYPERFLARE_SERVICE:-hyperflare}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Load kit location from /etc/hyperflare/kit.conf if present
+KIT_DIR=""
+KIT_USER=""
+if [[ -r "${KIT_CONF}" ]]; then
+  # shellcheck disable=SC1090
+  source "${KIT_CONF}"
+fi
+if [[ -z "${KIT_DIR}" && -d "${SCRIPT_DIR}/../config/models.d" ]]; then
+  KIT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+fi
+
+usage() {
+  cat <<EOF
+Usage: hyperflare-kit <command> [options]
+
+Commands:
+  update [--all] [--no-pull]  Pull latest hyperflare-kit from git and sync all model profiles & tools.
+                              Pass --all to also run hyperflare-update (binary + current core delta).
+  switch [PROFILE|options]    Launch interactive fzf model switcher (or pass flags to hyperflare-switch).
+  revert [TAG|previous]       Revert to a saved config snapshot (fzf picker if TAG omitted).
+  list                        List all available model profiles.
+  history                     List saved config revert snapshots.
+  status                      Show flare version, active config, service status, GPUs, and drive space.
+  -h, --help                  Show this help
+EOF
+}
+
+resolve_switch_bin() {
+  if [[ -x /usr/local/bin/hyperflare-switch ]]; then
+    printf '%s' /usr/local/bin/hyperflare-switch
+  elif [[ -x "${SCRIPT_DIR}/hyperflare-switch" ]]; then
+    printf '%s' "${SCRIPT_DIR}/hyperflare-switch"
+  else
+    echo "ERROR: hyperflare-switch not found." >&2
+    exit 1
+  fi
+}
+
+cmd_update() {
+  local do_pull=1 do_all=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-pull) do_pull=0; shift ;;
+      --all) do_all=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option for update: $1" >&2; exit 1 ;;
+    esac
+  done
+
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: run with sudo: sudo hyperflare-kit update" >&2
+    exit 1
+  fi
+
+  if [[ -z "${KIT_DIR}" || ! -d "${KIT_DIR}" ]]; then
+    echo "ERROR: KIT_DIR is not configured or missing (${KIT_DIR:-<unset>})." >&2
+    echo "       Set KIT_DIR=/path/to/hyperflare-kit in ${KIT_CONF} or re-run scripts/03-install-flare.sh." >&2
+    exit 1
+  fi
+
+  # 1. Pull latest hyperflare-kit from git as the repo owner
+  if [[ "${do_pull}" -eq 1 && -d "${KIT_DIR}/.git" ]]; then
+    local repo_owner="${KIT_USER:-$(stat -c '%U' "${KIT_DIR}")}"
+    echo "==> [hyperflare-kit] Pulling latest from git in ${KIT_DIR} (as ${repo_owner})..."
+    if [[ -n "${repo_owner}" && "${repo_owner}" != "root" ]]; then
+      sudo -u "${repo_owner}" -H git -C "${KIT_DIR}" pull --ff-only
+    else
+      git -C "${KIT_DIR}" pull --ff-only
+    fi
+  elif [[ "${do_pull}" -eq 1 ]]; then
+    echo "NOTE: ${KIT_DIR} is not a git repo; skipping git pull and syncing local files."
+  fi
+
+  # 2. Sync tools into /usr/local/bin/
+  echo "==> [hyperflare-kit] Syncing helper tools to /usr/local/bin/..."
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-kit"          /usr/local/bin/hyperflare-kit
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          /usr/local/bin/hyperflare-run
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-fetch-binary" /usr/local/bin/hyperflare-fetch-binary
+  install -m 0755 "${KIT_DIR}/bin/nvidia-gpu-tune"         /usr/local/bin/nvidia-gpu-tune
+  install -m 0755 "${KIT_DIR}/bin/gpu-oc.py"               /usr/local/bin/gpu-oc
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-dma-check.py" /usr/local/bin/hyperflare-dma-check
+  install -m 0755 "${KIT_DIR}/bin/hyperflare-bench.py"     /usr/local/bin/hyperflare-bench
+
+  # 3. Sync built-in model profiles to /etc/hyperflare/models.d/
+  # Updates kit-shipped profiles in place while leaving any custom user profiles untouched.
+  if [[ -d "${KIT_DIR}/config/models.d" ]]; then
+    mkdir -p "${PROFILES_DIR}"
+    local count=0 prof base
+    for prof in "${KIT_DIR}/config/models.d"/*.env; do
+      [[ -f "${prof}" ]] || continue
+      base="$(basename "${prof}")"
+      install -m 0644 "${prof}" "${PROFILES_DIR}/${base}"
+      count=$((count + 1))
+    done
+    echo "==> [hyperflare-kit] Synced ${count} model profiles into ${PROFILES_DIR}/"
+  fi
+
+  if [[ "${do_all}" -eq 1 && -x /usr/local/bin/hyperflare-update ]]; then
+    echo "==> [hyperflare-kit] Running hyperflare-update..."
+    /usr/local/bin/hyperflare-update
+  fi
+
+  echo
+  echo "Available profiles (run 'sudo hyperflare-kit switch' to pick with fzf):"
+  "$(resolve_switch_bin)" --list | sed 's/^/  /'
+}
+
+cmd_status() {
+  local flare_bin="/usr/local/bin/flare"
+  local mount_dir="/mnt/models"
+  local cur_repo="<unset>" cur_dep="<unset>" cur_gpus="<unset>"
+  if [[ -r "${ENV_FILE}" ]]; then
+    flare_bin="$(awk -F= '/^[[:space:]]*FLARE_BIN=/{print $2; exit}' "${ENV_FILE}" | tr -d "\"'")"
+    mount_dir="$(awk -F= '/^[[:space:]]*MOUNT_DIR=/{print $2; exit}' "${ENV_FILE}" | tr -d "\"'")"
+    cur_repo="$(awk -F= '/^[[:space:]]*MODEL_REPO=/{print $2; exit}' "${ENV_FILE}" | tr -d "\"'")"
+    cur_dep="$(awk -F= '/^[[:space:]]*DEPLOYMENT=/{print $2; exit}' "${ENV_FILE}" | tr -d "\"'")"
+    cur_gpus="$(awk -F= '/^[[:space:]]*GPUS=/{print $2; exit}' "${ENV_FILE}" | tr -d "\"'")"
+  fi
+  flare_bin="${flare_bin:-/usr/local/bin/flare}"
+  mount_dir="${mount_dir:-/mnt/models}"
+
+  echo "=== Hyperflare Kit Status ==="
+  echo "Kit repo    : ${KIT_DIR:-<unconfigured>}"
+  echo "Flare bin   : $("${flare_bin}" --version 2>/dev/null || echo "<missing>")"
+  echo "Active model: ${cur_repo} (${cur_dep}, GPUs=${cur_gpus})"
+  echo "Service     : $(systemctl is-active "${SERVICE}" 2>/dev/null || echo "not installed")"
+  if mountpoint -q "${mount_dir}" 2>/dev/null; then
+    echo "Models drive: $(df -h "${mount_dir}" | awk 'NR==2{printf "%s used / %s free (%s of %s)", $3, $4, $5, $2}')"
+  else
+    echo "Models drive: ${mount_dir} (not mounted)"
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    echo "GPUs:"
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total,power.limit --format=csv,noheader 2>/dev/null | sed 's/^/  /' || true
+  fi
+}
+
+SUBCMD="${1:-}"
+if [[ -z "${SUBCMD}" || "${SUBCMD}" == "-h" || "${SUBCMD}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift
+
+case "${SUBCMD}" in
+  update)  cmd_update "$@" ;;
+  switch)  exec "$(resolve_switch_bin)" "$@" ;;
+  revert)  exec "$(resolve_switch_bin)" --revert "$@" ;;
+  list)    exec "$(resolve_switch_bin)" --list ;;
+  history) exec "$(resolve_switch_bin)" --history ;;
+  status)  cmd_status ;;
+  *)
+    echo "Unknown command: ${SUBCMD}" >&2
+    usage
+    exit 1
+    ;;
+esac
