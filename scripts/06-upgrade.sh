@@ -313,13 +313,13 @@ echo "Backed up config + launcher to ${BACKUP_DIR}"
 
 # ---------- 3. launcher & tools + flare binary ----------
 if [[ "${INSTALL_LAUNCHER}" -eq 1 ]]; then
-  install -m 0755 "${KIT_DIR}/bin/flarectl"                /usr/local/bin/flarectl
-  ln -sfn /usr/local/bin/flarectl                          /usr/local/bin/hyperflare-kit
+  install -m 0755 "${KIT_DIR}/bin/fkit"                    /usr/local/bin/fkit
+  ln -sfn /usr/local/bin/fkit                              /usr/local/bin/flare-kit
   install -m 0755 "${KIT_DIR}/bin/hyperflare-run"          "${LAUNCHER}"
   install -m 0755 "${KIT_DIR}/bin/hyperflare-fetch-binary" /usr/local/bin/hyperflare-fetch-binary
   install -m 0755 "${KIT_DIR}/bin/hyperflare-update"       /usr/local/bin/hyperflare-update
   install -m 0755 "${KIT_DIR}/bin/hyperflare-switch"       /usr/local/bin/hyperflare-switch
-  echo "Installed flarectl, ${LAUNCHER}, hyperflare-fetch-binary, hyperflare-update, hyperflare-switch"
+  echo "Installed fkit, ${LAUNCHER}, hyperflare-fetch-binary, hyperflare-update, hyperflare-switch"
 fi
 
 if [[ "${UPDATE_BINARY}" -eq 1 ]]; then

@@ -1,4 +1,4 @@
-# Hyperflare System Kit (`DeepSeek-V4.1-Flash` on Proxmox / VFIO)
+# `flare-kit` (`DeepSeek-V4.1-Flash` on Proxmox / VFIO)
 
 Portable, modular, system-level setup for **NVIDIA Hyperflare** and standalone **NVIDIA GPU tuning** on Debian 13 / Ubuntu 24.04+ VMs (assumes NVIDIA driver is already installed).
 
@@ -33,10 +33,10 @@ Or run any step individually:
 
 ## Installed System Layout
 
-- **Commands:** `/usr/local/bin/flare`, `/usr/local/bin/flarectl` *(symlinked as `hyperflare-kit`)*, `/usr/local/bin/hyperflare-run`, `/usr/local/bin/hyperflare-switch`, `/usr/local/bin/hyperflare-update`, `/usr/local/bin/hyperflare-fetch-binary`, `/usr/local/bin/nvidia-gpu-tune`, `/usr/local/bin/gpu-oc`, `/usr/local/bin/hyperflare-dma-check`, `/usr/local/bin/hyperflare-bench`
+- **Commands:** `/usr/local/bin/flare`, `/usr/local/bin/fkit` *(symlinked as `flare-kit`)*, `/usr/local/bin/hyperflare-run`, `/usr/local/bin/hyperflare-switch`, `/usr/local/bin/hyperflare-update`, `/usr/local/bin/hyperflare-fetch-binary`, `/usr/local/bin/nvidia-gpu-tune`, `/usr/local/bin/gpu-oc`, `/usr/local/bin/hyperflare-dma-check`, `/usr/local/bin/hyperflare-bench`
 - **Configs:**
   - `/etc/hyperflare/hyperflare.env` — active model, GPUs, VRAM/RAM pools, port, MTP settings
-  - `/etc/hyperflare/models.d/*.env` — saved model profiles for `flarectl switch`
+  - `/etc/hyperflare/models.d/*.env` — saved model profiles for `fkit switch`
   - `/etc/default/nvidia-gpu-tune` — persistence mode, power limit (`300W`), clock offsets (`+6000 MHz` mem)
 - **Systemd & udev:**
   - `/etc/systemd/system/nvidia-gpu-tune.service`
@@ -69,27 +69,27 @@ gpu-oc
 hyperflare-bench
 ```
 
-## Day-to-Day Control (`flarectl`)
+## Day-to-Day Control (`fkit`)
 
 Dedicated models drive sizing (format with `sudo mkfs.ext4 -m 1 -L models /dev/sdX1` to reclaim 4% reserved blocks):
-- **Minimum (`500 GiB`):** fits 1× DeepSeek-V4.1-Flash core (`~377 GiB`) + prefix cache + staging; `flarectl switch` automatically purges old cores *before* downloading when `< 210 GiB` is free.
+- **Minimum (`500 GiB`):** fits 1× DeepSeek-V4.1-Flash core (`~377 GiB`) + prefix cache + staging; `fkit switch` automatically purges old cores *before* downloading when `< 210 GiB` is free.
 - **Recommended (`600 GiB – 1 TB`):** at `>= 600 GiB`, same-family switches reuse ~185–200 GiB of hardlinked Engram blobs before purging the old core (much faster downloads).
 
 ```bash
 # Check active profile health, every model endpoint, VRAM/RAM/drive, & auto-show logs on error
-flarectl status
+fkit status
 
 # Pull latest curated profiles & tools from this repo
-sudo flarectl update                # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
-sudo flarectl update --all          # also update official flare binary + current core delta
+sudo fkit update                # git pull + sync /etc/hyperflare/models.d/ & /usr/local/bin/
+sudo fkit update --all          # also update official flare binary + current core delta
 
 # Open interactive fzf picker over saved profiles
-sudo flarectl switch
+sudo fkit switch
 
 # Quick commands
-flarectl logs -f                    # stream hyperflare.service journald logs
-flarectl list                       # list all saved model profiles
-sudo flarectl switch deepseek-v4.1-flash
+fkit logs -f                    # stream hyperflare.service journald logs
+fkit list                       # list all saved model profiles
+sudo fkit switch deepseek-v4.1-flash
 ```
 
 Every switch deletes old cores + caches from `/mnt/models` to keep the dedicated drive clean, downloads the new core, and restarts `hyperflare.service`.

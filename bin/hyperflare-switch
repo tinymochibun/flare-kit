@@ -689,7 +689,7 @@ case "${MODE}" in
       done
     fi
     if [[ "${#MENU_ENTRIES[@]}" -eq 0 ]]; then
-      echo "ERROR: No profiles found in ${PROFILES_DIR}. Run 'sudo flarectl update' first." >&2
+      echo "ERROR: No profiles found in ${PROFILES_DIR}. Run 'sudo fkit update' first." >&2
       exit 1
     fi
 
