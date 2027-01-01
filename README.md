@@ -4,6 +4,8 @@ Portable, modular, system-level setup for **NVIDIA Hyperflare** and standalone *
 
 Nothing is installed into `/home/*`: all binaries live in `/usr/local/bin`, machine-specific knobs live in `/etc`, services run via `systemd`, and logs go to `journald`.
 
+> **Hardware defaults:** The bundled profile (`gb202-tp2`) and `/etc/default/nvidia-gpu-tune` defaults (`POWER_LIMIT_W=300`, `MEM_OC_MHZ=6000`) are tuned for **2× NVIDIA RTX PRO 6000 Blackwell** (`96 GiB` each). If you are on different GPUs, edit `config/nvidia-gpu-tune.env.example` (or `/etc/default/nvidia-gpu-tune` before enabling `nvidia-gpu-tune.service`) and pick an appropriate deployment/profile for your hardware.
+
 ## Quick Start on a Fresh VM
 
 ```bash
